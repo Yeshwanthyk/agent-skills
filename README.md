@@ -61,9 +61,10 @@ Whether it helps is measured with `python3 scripts/audit-sessions.py --days N`, 
 | [`correct`](./skills/correct) | Stop a mistake agents keep repeating in a repo, with types, checks, or tests. |
 | [`diagnose`](./skills/diagnose) | Reproduce a bug, find the cause, and prove the smallest fix. |
 | [`emphasis`](./skills/emphasis) | Lay out a status as a big-type board: colored pills, each with its action, asks pinned on top. |
+| [`extract-taste`](./skills/extract-taste) | Turn any visual reference (site, image, video, or app) into a live code canvas of its palette, fonts, type scale, and key elements. |
 | [`formal-verification-skill`](./skills/formal-verification-skill) | Build or fix a project skill that checks every named obligation in a high-risk area, at creation and on each use. |
 | [`how`](./skills/how) | Explain how code works and why it was built that way, or teach it in plain layers. |
-| [`invariants`](./skills/invariants) | Check state transitions in TLA+ with EveryState, prove properties with Lean, or test contracts with generated inputs. |
+| [`invariants`](./skills/invariants) | Check state transitions with TLA+ and EveryState or Spock, prove properties with Lean, or test contracts with generated inputs. |
 | [`meat-review`](./skills/meat-review) | Review a diff, branch, or PR as a walk: an interactive flow, then a few steps of the code that matters, sized to the change. |
 | [`notify`](./skills/notify) | Get a Mac alert (chime and dialog) when a check, deploy, or background job finishes. |
 | [`plan`](./skills/plan) | Turn a settled approach into ordered chunks with risks and proof. |
@@ -93,6 +94,7 @@ None of these are required. A few skills call them when they are installed.
 | [`gh`](https://cli.github.com/) | `show-me` PR workflow |
 | [`calldiff`](https://github.com/tanishqkancharla/calldiff) (Node 22+) | `show-me`, `viz`, `meat-review` |
 | [`git`](https://git-scm.com/) and [Rust/cargo](https://rustup.rs/), which build [everystate](https://github.com/mattzcarey/everystate) for [TLA+](https://lamport.azurewebsites.net/tla/tla.html) checks; no Java | `invariants`, `formal-verification-skill` |
+| [Spock](./skills/invariants/references/model-checkers.md#spock) for native models, with Z3 for inductive proofs | `invariants`, `formal-verification-skill` |
 | [Lean 4](https://lean-lang.org/) | `invariants`, `formal-verification-skill` |
 | [Kani](https://model-checking.github.io/kani/), [Verus](https://github.com/verus-lang/verus), [CBMC](https://www.cprover.org/cbmc/), or [Dafny](https://dafny.org/) | `invariants`, `formal-verification-skill` |
 
@@ -110,4 +112,4 @@ None of these are required. A few skills call them when they are installed.
 
 ## Credits
 
-`research` and `writing-for-agents` are adapted from [mattpocock/skills](https://github.com/mattpocock/skills) (MIT). The `show-me` PR sections draw on its `pr` skill and on Dex Horthy's [humanlayer/skills](https://github.com/humanlayer/skills). The router and its playbooks draw on the [Cursor pstack plugin](https://github.com/cursor/plugins/tree/main/pstack) (MIT), `formal-verification-skill` on its `create-formal-verification-skill` (0.15.27) and `maintain-formal-verification-skill` (0.15.36), and `tla_chart.py`'s rule loop and state-graph check on its `statechart` (0.15.36). The staged-delivery rules in [sequence-verifiable-units](skills/yesh-router/references/principles/sequence-verifiable-units.md) draw on [Vuk97/forward-implementation-first](https://github.com/Vuk97/forward-implementation-first).
+`research` and `writing-for-agents` are adapted from [mattpocock/skills](https://github.com/mattpocock/skills) (MIT). The `show-me` PR sections draw on its `pr` skill and on Dex Horthy's [humanlayer/skills](https://github.com/humanlayer/skills). The router and its playbooks draw on the [Cursor pstack plugin](https://github.com/cursor/plugins/tree/main/pstack) (MIT), `formal-verification-skill` on its `create-formal-verification-skill` (0.15.27) and `maintain-formal-verification-skill` (0.15.36), and `tla_chart.py`'s rule loop and state-graph check on its `statechart` (0.15.36). The staged-delivery rules in [sequence-verifiable-units](skills/yesh-router/references/principles/sequence-verifiable-units.md) draw on [Vuk97/forward-implementation-first](https://github.com/Vuk97/forward-implementation-first). `extract-taste` is from [ibelick/skills](https://github.com/ibelick/skills/tree/main/skills/extract-taste).

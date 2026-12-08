@@ -35,10 +35,11 @@ Each line leads with the words the user types. Lines marked *On request* run onl
 
 **Shape and plan**
 - architecture / boundary / where should this live / data model / entities: an unsettled boundary → [architect](../architect/SKILL.md)
-- state analysis / invariants / state machine / concurrency / recovery / lock or pin X to Y / versions / replay / property test / fuzz: authoritative state, TLA+ with EveryState for transition orderings, generated-input contracts, untrusted parsers → [invariants](../invariants/SKILL.md)
+- state analysis / invariants / state machine / concurrency / recovery / lock or pin X to Y / versions / replay / Spock / property test / fuzz: authoritative state, model checking with TLA+ and EveryState or Spock, generated-input contracts, untrusted parsers → [invariants](../invariants/SKILL.md)
 - *On request:* sharpen / what's the real goal: shape a task before starting, then match again → [sharpen](../sharpen/SKILL.md)
 - plan / breakdown / handoff / migration plan / list the full plan: a settled approach needs ordered chunks; a speculative one goes to architect first → [plan](../plan/SKILL.md)
 - try it / sketch / prototype: a design question a throwaway run can settle → [prototype](playbooks/prototype.md)
+- extract taste / in the style of / visual reference / taste canvas: turn a site, image, video, or app into a live code canvas of its palette, fonts, type scale, and key elements, or build from `taste/` → [extract-taste](../extract-taste/SKILL.md)
 
 **Measure**
 - perf / slow / regression: a one-off performance problem → [perf-issue](playbooks/perf-issue.md)

@@ -1,6 +1,6 @@
 ---
 name: invariants
-description: "Analyze state transitions, races, and recovery with TLA+ and EveryState; prove code properties, property-test contracts, or fuzz untrusted inputs."
+description: "Analyze state transitions, races, and recovery with TLA+ and EveryState or Spock; prove code properties, property-test contracts, or fuzz untrusted inputs."
 ---
 
 # Invariants

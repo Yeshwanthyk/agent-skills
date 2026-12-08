@@ -1,0 +1,89 @@
+// Typed port of GiftCard.tla. Each tab can press once and receive one answer.
+type Tab;
+const FIX: Bool;
+
+type Card = | Unused | Used
+type Page = | Form | Checking | Credited | Rejected
+
+struct State {
+    card: Card,
+    credits: Int,
+    seen: Map<Tab, Option<Card>>,
+    ui: Map<Tab, Page>,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            card: Unused,
+            credits: 0,
+            seen: { t -> None for t: Tab },
+            ui: { t -> Form for t: Tab },
+        }
+    }
+
+    action press(self, t: Tab) -> State {
+        require self.ui[t] == Form;
+        Self {
+            ..self,
+            seen: self.seen.update(t, Some(self.card)),
+            ui: self.ui.update(t, Checking),
+        }
+    }
+
+    action answer(self, t: Tab) -> State {
+        require self.ui[t] == Checking;
+        let unused = if FIX { self.card == Unused } else { self.seen[t] == Some(Unused) };
+        if unused {
+            Self {
+                ..self,
+                card: Used,
+                credits: self.credits + 1,
+                ui: self.ui.update(t, Credited),
+            }
+        } else {
+            Self { ..self, ui: self.ui.update(t, Rejected) }
+        }
+    }
+
+    action next(self) -> State {
+        any t: Tab { any { self.press(t), self.answer(t) } }
+    }
+
+    fn finished(self) -> Bool {
+        all t: Tab { self.ui[t] == Credited || self.ui[t] == Rejected }
+    }
+
+    fn no_double_credit(self) -> Bool {
+        self.credits <= 1
+    }
+
+    // The credit count records exactly whether the card was used.
+    fn credits_match_card(self) -> Bool {
+        self.credits == if self.card == Unused { 0 } else { 1 }
+    }
+}
+
+model fixed {
+    type Tab = {t1, t2};
+    const FIX = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::no_double_credit];
+    terminal = State::finished;
+}
+
+model buggy {
+    ..fixed;
+    const FIX = false;
+    expect = invariant(State::no_double_credit);
+}
+
+model any_tabs {
+    const FIX = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::no_double_credit];
+    inductive = [State::credits_match_card];
+    deadlock = false;
+}

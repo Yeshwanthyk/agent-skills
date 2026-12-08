@@ -134,6 +134,53 @@ AllCredited == <>(\\A t \\in Tabs : ui[t] = "credited")
             FAILS.append(f"{label}: exit {p.returncode}, want 3")
         expect(label, p.stderr, r"^SETUP NEEDED: ", r"^  fix: ", r"ask whether to set it up", absent=[r"Traceback"])
 
+    # 10. Bridge: Spock counterexample converts and replays in EveryState (12 on baseline, 20 on fixed).
+    d = variant()
+    p = subprocess.run(
+        [sys.executable, SCRIPT, "bridge", "GiftCard.spock", "GiftCard.tla",
+         "--model", "buggy", "--fix", "GiftCardFixed.cfg", "-o", "bridged.jsonl"],
+        cwd=d, capture_output=True, text=True,
+    )
+    if p.returncode != 0:
+        FAILS.append(f"bridge: exit {p.returncode}, want 0\n{p.stdout}{p.stderr}")
+    expect("bridge", p.stdout, r"reproduces violation \(exit 12", r"rejects counterexample \(exit 20")
+    bridged = open(os.path.join(d, "bridged.jsonl")).read() if os.path.exists(os.path.join(d, "bridged.jsonl")) else ""
+    expect("bridge jsonl", bridged, r'"action":"Press"', r'"action":"Answer"', r'"params":\["t1"\]')
+
+    # 11. Unified pipeline: Spock check (+ prove if z3 is installed) -> bridge -> EveryState + viz -> traces.
+    d = variant()
+    pl_args = [
+        sys.executable, SCRIPT, "pipeline", "GiftCard.tla",
+        "--spock", "GiftCard.spock", "--spock-model", "buggy", "--spock-fix", "fixed",
+        "--require-rule", "NoDoubleCredit", "--viz", "chart.viz", "--fix", "GiftCardFixed.cfg",
+        "--fields", "credits",
+        "--trace", "double-credit.jsonl", "--good-trace", "single-credit.jsonl",
+        "--require-actions", "press,answer", "--require-fields", "credits",
+    ]
+    if shutil.which("z3"):
+        pl_args += ["--spock-prove", "any_tabs"]
+    p = subprocess.run(pl_args, cwd=d, capture_output=True, text=True)
+    if p.returncode != 0:
+        FAILS.append(f"pipeline: exit {p.returncode}, want 0\n{p.stdout}{p.stderr}")
+    expect("pipeline", p.stdout,
+           r"== 1\. Spock check", r"current \(buggy\): invariant", r"fixed \(fixed\): ok",
+           r"== 3\. Spock -> EveryState bridge", r"reproduces violation \(exit 12", r"rejects counterexample \(exit 20",
+           r"== 4\. EveryState check", r"^  twotabs: fixed",
+           r"== 5\. Recorded trace conformance", r"spock \[fixed\] single-credit\.jsonl: matches \(exit 0\)",
+           r"everystate \[GiftCardFixed\.cfg\] single-credit\.jsonl: conforms \(exit 0\)",
+           r"^pipeline: PASS ")
+    if shutil.which("z3"):
+        expect("pipeline prove", p.stdout, r"== 2\. Spock prove", r"any_tabs: proved")
+
+    # 12. Spock offline exits 3 with SETUP NEEDED and no traceback.
+    e = {k: v for k, v in os.environ.items() if k != "SPOCK"}
+    e.update(PATH=bare, https_proxy="http://127.0.0.1:9", HTTPS_PROXY="http://127.0.0.1:9",
+             XDG_CACHE_HOME=tempfile.mkdtemp(prefix="spock-cache-"))
+    p = subprocess.run([sys.executable, SCRIPT, "engine", "--spock"], cwd=EXAMPLE, capture_output=True, text=True, env=e)
+    if p.returncode != 3:
+        FAILS.append(f"spock offline: exit {p.returncode}, want 3")
+    expect("spock offline", p.stderr, r"^SETUP NEEDED: ", r"^  fix: ", r"ask whether to set it up", absent=[r"Traceback"])
+
     for f in FAILS:
         print("FAIL", f)
     print("ok" if not FAILS else f"{len(FAILS)} failed")

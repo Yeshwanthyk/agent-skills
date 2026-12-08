@@ -1,12 +1,18 @@
 #!/usr/bin/env python3
-"""Model-check a TLA+ spec with everystate and report the result on the flow's statechart.
+"""Model-check a TLA+ spec with everystate and/or a Spock spec, and tie them together in one pipeline.
 
   tla_chart.py run SPEC.tla [--config C.cfg] [--chart ui] [--viz CHART.viz] [--fix FIXED.cfg]
                             [--require-rule NAME ...] [-o OUT.viz] [--timeout 300] [--graph-limit 20000]
+  tla_chart.py pipeline SPEC.tla --spock SPEC.spock [--config C.cfg] [--fix FIXED.cfg]
+                            [--spock-model M] [--spock-fix F] [--spock-prove P]
+                            [--require-rule NAME ...] [--viz CHART.viz] [--action-map S=T ...] [--fields f1,f2]
+                            [--trace BAD.jsonl] [--good-trace GOOD.jsonl]
+  tla_chart.py bridge SPEC.spock SPEC.tla [--model M] [--config C.cfg] [--fix FIXED.cfg]
+                            [--action-map S=T ...] [--fields f1,f2] [-o TRACE.jsonl]
   tla_chart.py conform TRACE.jsonl SPEC.tla [--config C.cfg] [everystate conform options]
   tla_chart.py types SPEC.tla [--config C.cfg] [-o SPEC.types.ts]
   tla_chart.py log TRACE.txt [--chart ui]      read a TLC-format trace printed elsewhere
-  tla_chart.py engine                          print the pinned everystate binary, building it once
+  tla_chart.py engine [--spock | --all]        print the pinned everystate and/or spock binary, caching once
 
 `run` checks every rule in the config (the current code): each INVARIANT, deadlock unless the config turns
 it off, and each PROPERTY. When a rule breaks it prints the shortest counterexample, drops that rule and
@@ -32,19 +38,36 @@ import collections
 import hashlib
 import json
 import os
+import platform
 import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
+import urllib.error
+import urllib.request
 import xml.etree.ElementTree as ET
+import zipfile
 
-VERSION = "5"  # bump on a behavior change; a verify skill that copies this file records it
+VERSION = "6"  # bump on a behavior change; a verify skill that copies this file records it
 ES_REPO = "https://github.com/mattzcarey/everystate"
 ES_COMMIT = "28fd7c5f9069a021b7a9702007e2f2b054a789fb"  # EveryState v0.4.1
 ES_VERSION = "0.4.1"
 ENGINE = f"everystate {ES_VERSION} ({ES_COMMIT[:7]})"
+SPOCK_VERSION = "0.13.0"
+SPOCK_ENGINE = f"spock {SPOCK_VERSION}"
+SPOCK_RELEASE = f"https://github.com/leostera/spock/releases/download/v{SPOCK_VERSION}"
+SPOCK_ASSETS = {
+    ("darwin", "arm64"): ("spock-aarch64-apple-darwin.tar.gz", "f3f295a930289638637a91cd6870f14bbe94c718957e8858905cc8a118b4f147"),
+    ("darwin", "x86_64"): ("spock-x86_64-apple-darwin.tar.gz", "4c83ce3391c78ccb37fcb3a07e40a8b8454c0eaa4f988c0c6408d38e874af93e"),
+    ("linux", "aarch64"): ("spock-aarch64-unknown-linux-musl.tar.gz", "4bd6b9387ee45ecf392688ae3e8c53a33c140908ea7500fce2d76a7cf4d5bee4"),
+    ("linux", "arm64"): ("spock-aarch64-unknown-linux-musl.tar.gz", "4bd6b9387ee45ecf392688ae3e8c53a33c140908ea7500fce2d76a7cf4d5bee4"),
+    ("linux", "x86_64"): ("spock-x86_64-unknown-linux-musl.tar.gz", "39376294f2be3d9941abfba63be657b356c8475687f0330fe99413e66aaba8d2"),
+    ("win32", "amd64"): ("spock-x86_64-pc-windows-msvc.zip", "2c780ffb67f369ec179cdee473ac3aa6afce3cb914496d3537e13766eef611c2"),
+    ("win32", "x86_64"): ("spock-x86_64-pc-windows-msvc.zip", "2c780ffb67f369ec179cdee473ac3aa6afce3cb914496d3537e13766eef611c2"),
+}
 HERE = os.path.dirname(os.path.abspath(__file__))
 VIZ_PY = os.path.join(HERE, "..", "..", "viz", "scripts", "viz.py")
 EXIT = {0: "clean", 10: "assumption violated", 11: "deadlock", 12: "invariant violated",
@@ -112,6 +135,73 @@ def engine_path():
 def es_cmd(es, lib=None, main="tlc2.TLC"):
     """everystate's command line; with lib, its TLC-compatible form, the only one that takes a module library."""
     return [es, "java", f"-DTLA-Library={lib}", main] if lib else [es]
+
+
+def spock_path():
+    """The pinned spock binary: $SPOCK, cached release under ~/.cache/spock, PATH, or downloaded once."""
+    if os.environ.get("SPOCK"):
+        binary = shutil.which(os.environ["SPOCK"])
+        if binary:
+            version = subprocess.run([binary, "--version"], capture_output=True, text=True)
+            if version.returncode == 0 and version.stdout.strip() == SPOCK_ENGINE:
+                return os.path.abspath(binary)
+        setup_needed(f"SPOCK must point to {SPOCK_ENGINE}.",
+                     "unset SPOCK to fetch the pinned release, or point it to the matching executable")
+    cache = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"),
+                         "spock", f"v{SPOCK_VERSION}")
+    exe = "spock.exe" if sys.platform == "win32" else "spock"
+    binary = os.path.join(cache, exe)
+    if os.path.exists(binary):
+        return binary
+    on_path = shutil.which("spock")
+    if on_path:
+        version = subprocess.run([on_path, "--version"], capture_output=True, text=True)
+        if version.returncode == 0 and version.stdout.strip() == SPOCK_ENGINE:
+            return os.path.abspath(on_path)
+    plat = (sys.platform, platform.machine().lower())
+    asset_info = SPOCK_ASSETS.get(plat)
+    if not asset_info:
+        setup_needed(f"no prebuilt {SPOCK_ENGINE} archive for {plat[0]}/{plat[1]}.",
+                     f"build spock v{SPOCK_VERSION} from https://github.com/leostera/spock and set SPOCK=/path/to/spock")
+    asset, want_sha = asset_info
+    url = f"{SPOCK_RELEASE}/{asset}"
+    os.makedirs(cache, exist_ok=True)
+    archive = os.path.join(cache, asset + ".part")
+    print(f"downloading {SPOCK_ENGINE} -> {binary} (once)", file=sys.stderr)
+    try:
+        with urllib.request.urlopen(url, timeout=30) as resp, open(archive, "wb") as out:
+            shutil.copyfileobj(resp, out)
+    except (urllib.error.URLError, OSError) as e:
+        if os.path.exists(archive):
+            os.remove(archive)
+        setup_needed(f"cannot download {url} ({e}); offline, or GitHub is blocked.",
+                     f"rerun where there is network, or install {SPOCK_ENGINE} and set SPOCK=/path/to/spock")
+    got_sha = hashlib.sha256(open(archive, "rb").read()).hexdigest()
+    if got_sha != want_sha:
+        os.remove(archive)
+        sys.exit(f"spock archive checksum mismatch for {asset}: got {got_sha}, want {want_sha}")
+    try:
+        part = binary + ".part"
+        if asset.endswith(".zip"):
+            with zipfile.ZipFile(archive) as zf:
+                member = next((m for m in zf.namelist() if os.path.basename(m) == exe), None)
+                if not member:
+                    sys.exit(f"{exe} not found inside {asset}")
+                with zf.open(member) as src, open(part, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+        else:
+            with tarfile.open(archive, "r:gz") as tf:
+                member = next((m for m in tf.getmembers() if m.isfile() and os.path.basename(m.name) == exe), None)
+                if not member:
+                    sys.exit(f"{exe} not found inside {asset}")
+                with tf.extractfile(member) as src, open(part, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+        os.chmod(part, 0o755)
+        os.replace(part, binary)
+    finally:
+        if os.path.exists(archive):
+            os.remove(archive)
+    return binary
 
 
 # ---------- TLA+ values ----------
@@ -942,6 +1032,347 @@ def cmd_conform(a, rest):
     return subprocess.run(cmd, cwd=os.path.dirname(spec)).returncode
 
 
+# ---------- spock + everystate bridge & unified pipeline ----------
+
+def parse_action_map(items):
+    """Parse ['State::press=Press', ...] into a dict."""
+    out = {}
+    for item in items or ():
+        if "=" not in item:
+            sys.exit(f"invalid --action-map {item!r}: expected SPOCK_ACTION=TLA_ACTION")
+        k, v = item.split("=", 1)
+        out[k.strip()] = v.strip()
+    return out
+
+
+def parse_fields(items):
+    """Parse ['credits', 'card,credits'] into a deduplicated list of field names (or None if empty)."""
+    out = []
+    for item in items or ():
+        for part in item.split(","):
+            part = part.strip()
+            if part and part not in out:
+                out.append(part)
+    return out or None
+
+
+def default_tla_action(spock_action):
+    """Map Spock action ('State::press' or 'place_order') to TLA+ PascalCase ('Press', 'PlaceOrder')."""
+    short = spock_action.split("::")[-1]
+    if "_" not in short and short[:1].isupper():
+        return short
+    return "".join(p[:1].upper() + p[1:] for p in short.split("_") if p)
+
+
+def spock_trace_to_everystate(entries, action_map=None, fields=None):
+    """Convert Spock trace entries (check --json .trace or Spock JSONL) to EveryState conform JSONL records."""
+    amap = action_map or {}
+    out = []
+    for entry in entries:
+        st = entry.get("state") or {}
+        if fields is not None:
+            obs = {k: st[k] for k in fields if k in st}
+        else:
+            obs = {k: v for k, v in st.items() if isinstance(v, (int, bool))}
+        act = entry.get("action")
+        if act is None:
+            out.append({"state": obs})
+        else:
+            short = act.split("::")[-1]
+            tla_act = amap.get(act) or amap.get(short) or default_tla_action(act)
+            rec = {"action": tla_act}
+            args = entry.get("args")
+            if args is None and "params" in entry:
+                args = entry.get("params")
+            if args:
+                rec["params"] = list(args)
+            if obs:
+                rec["state"] = obs
+            out.append(rec)
+    return out
+
+
+def write_jsonl(records, path):
+    with open(path, "w") as f:
+        for rec in records:
+            f.write(json.dumps(rec, separators=(",", ":")) + "\n")
+
+
+def read_jsonl(path):
+    with open(path) as f:
+        return [json.loads(line) for line in f if line.strip()]
+
+
+def run_spock_json(spock_bin, args, cwd, timeout):
+    """Run spock with --json; return (exit_code_or_None, parsed_dict_or_None, combined_output, seconds)."""
+    cmd = [spock_bin, *args, "--json"]
+    t0 = time.time()
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, cwd=cwd, timeout=timeout)
+        secs = time.time() - t0
+        data = None
+        if p.stdout.strip():
+            try:
+                data = json.loads(p.stdout)
+            except json.JSONDecodeError:
+                data = None
+        return p.returncode, data, p.stdout + p.stderr, secs
+    except subprocess.TimeoutExpired as e:
+        out = (e.stdout or b"").decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
+        return None, None, out, time.time() - t0
+
+
+def run_es_conform(es, trace_path, spec, cfg, timeout):
+    """Run everystate conform quietly; return (exit_code_or_None, combined_output, seconds)."""
+    cmd = [es, "conform", "-trace", os.path.abspath(trace_path), "-config", os.path.abspath(cfg), os.path.basename(spec)]
+    t0 = time.time()
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, cwd=os.path.dirname(os.path.abspath(spec)), timeout=timeout)
+        return p.returncode, p.stdout + p.stderr, time.time() - t0
+    except subprocess.TimeoutExpired as e:
+        out = (e.stdout or b"").decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
+        return None, out, time.time() - t0
+
+
+def bridge_replay(es, trace_entries, tla_spec, cfg, fix_cfg, action_map, fields, timeout, out_path=None):
+    """Convert Spock trace entries to EveryState JSONL and replay against baseline (and optional fixed) TLA+ cfg.
+    Returns (ok, summary_lines, exit_code)."""
+    records = spock_trace_to_everystate(trace_entries, action_map=action_map, fields=fields)
+    tmp = None
+    try:
+        if out_path:
+            trace_file = os.path.abspath(out_path)
+        else:
+            tmp = tempfile.mkdtemp(prefix="spock-bridge-")
+            trace_file = os.path.join(tmp, "spock-to-everystate.jsonl")
+        write_jsonl(records, trace_file)
+        lines = []
+        if out_path:
+            lines.append(f"  trace: {trace_file} ({len(records)} lines)")
+        ok = True
+        code_base, out_base, secs_base = run_es_conform(es, trace_file, tla_spec, cfg, timeout)
+        if code_base == 12:
+            lines.append(f"  baseline ({os.path.basename(cfg)}): reproduces violation (exit 12, {secs_base:.3f}s)")
+        elif code_base == 0:
+            ok = False
+            lines.append(f"  baseline ({os.path.basename(cfg)}): admitted without violation (exit 0) — expected exit 12")
+        elif code_base == 20:
+            ok = False
+            lines.append(f"  baseline ({os.path.basename(cfg)}): rejected trace (exit 20) — check --action-map / --fields\n{tail(out_base, 6)}")
+        else:
+            ok = False
+            lines.append(f"  baseline ({os.path.basename(cfg)}): error (exit {code_base})\n{tail(out_base, 6)}")
+            return False, lines, 2
+        if fix_cfg:
+            code_fix, out_fix, secs_fix = run_es_conform(es, trace_file, tla_spec, fix_cfg, timeout)
+            if code_fix == 20:
+                lines.append(f"  fixed ({os.path.basename(fix_cfg)}): rejects counterexample (exit 20, {secs_fix:.3f}s)")
+            elif code_fix in (0, 12):
+                ok = False
+                lines.append(f"  fixed ({os.path.basename(fix_cfg)}): still admits counterexample (exit {code_fix}) — expected exit 20")
+            else:
+                ok = False
+                lines.append(f"  fixed ({os.path.basename(fix_cfg)}): error (exit {code_fix})\n{tail(out_fix, 6)}")
+                return False, lines, 2
+        return ok, lines, 0 if ok else 1
+    finally:
+        if tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+def cmd_bridge(a):
+    """Export a Spock counterexample and replay it through EveryState conform."""
+    spock_spec = os.path.abspath(a.spock_spec)
+    tla_spec = os.path.abspath(a.tla_spec)
+    cfg = os.path.abspath(a.config or os.path.splitext(tla_spec)[0] + ".cfg")
+    fix_cfg = os.path.abspath(a.fix) if a.fix else None
+    amap = parse_action_map(a.action_map)
+    fields = parse_fields(a.fields)
+    sp = spock_path()
+    es = engine_path()
+    sp_args = ["check", os.path.basename(spock_spec), "--no-cache"]
+    if a.model:
+        sp_args += ["--model", a.model]
+    code, data, raw, secs = run_spock_json(sp, sp_args, os.path.dirname(spock_spec), a.timeout)
+    if code is None or data is None:
+        print(f"spock check failed (exit {code}):\n{tail(raw)}", file=sys.stderr)
+        return 2
+    trace = data.get("trace") or []
+    outcome = (data.get("outcome") or {}).get("kind", "?")
+    name = (data.get("outcome") or {}).get("name")
+    print(f"bridge ({os.path.basename(spock_spec)} [{a.model or 'default'}] -> {os.path.basename(tla_spec)}): "
+          f"spock {outcome}{f' ({name})' if name else ''}, {len(trace)} states ({secs:.3f}s)")
+    if not trace:
+        print("  no counterexample trace to replay")
+        return 0 if code == 0 else 1
+    ok, lines, rc = bridge_replay(es, trace, tla_spec, cfg, fix_cfg, amap, fields, a.timeout, out_path=a.o)
+    for line in lines:
+        print(line)
+    return rc
+
+
+def cmd_pipeline(a):
+    """Run Spock (check + optional prove), bridge counterexample into EveryState, run EveryState + viz, and check traces."""
+    tla_spec = os.path.abspath(a.spec)
+    spock_spec = os.path.abspath(a.spock)
+    cfg = os.path.abspath(a.config or os.path.splitext(tla_spec)[0] + ".cfg")
+    fix_cfg = os.path.abspath(a.fix) if a.fix else None
+    amap = parse_action_map(a.action_map)
+    fields = parse_fields(a.fields)
+    req_actions = parse_fields(a.require_actions)
+    req_fields = parse_fields(a.require_fields)
+
+    # Pre-flight TLA+ rule coverage check before invoking engines.
+    baseline = cfg_rules(read_cfg(cfg))
+    gap = coverage_gap(cfg, baseline, a.require_rule)
+    if not gap and fix_cfg:
+        invs, props, baseline_dl = baseline
+        fixed = cfg_rules(read_cfg(fix_cfg))
+        gap = coverage_gap(fix_cfg, fixed, invs + props)
+        if not gap and baseline_dl and not fixed[2]:
+            gap = f"{fix_cfg}: not checked (baseline deadlock check disabled)"
+    if gap:
+        print(gap, file=sys.stderr)
+        return 2
+
+    sp = spock_path()
+    es = engine_path()
+    spock_dir = os.path.dirname(spock_spec)
+    spock_file = os.path.basename(spock_spec)
+    stages = []  # list of (name, passed, error)
+
+    # Stage 1: Spock model check (current / buggy, plus optional fixed)
+    print(f"== 1. Spock check ({SPOCK_ENGINE}) ==")
+    sp_model = a.spock_model
+    sp_args = ["check", spock_file, "--no-cache"] + (["--model", sp_model] if sp_model else [])
+    code_cur, data_cur, raw_cur, secs_cur = run_spock_json(sp, sp_args, spock_dir, a.timeout)
+    if code_cur is None or data_cur is None:
+        print(f"  current ({sp_model or 'default'}): error (exit {code_cur})\n{tail(raw_cur)}")
+        return 2
+    out_cur = data_cur.get("outcome") or {}
+    kind_cur = out_cur.get("kind", "?")
+    name_cur = out_cur.get("name")
+    trace_cur = data_cur.get("trace") or []
+    print(f"  current ({sp_model or 'default'}): {kind_cur}{f' ({name_cur})' if name_cur else ''} · "
+          f"{data_cur.get('distinct', '?')} distinct states, depth {data_cur.get('depth', '?')} ({secs_cur:.3f}s)")
+    spock_ok = True
+    if a.spock_fix:
+        fx_args = ["check", spock_file, "--no-cache", "--model", a.spock_fix]
+        code_fx, data_fx, raw_fx, secs_fx = run_spock_json(sp, fx_args, spock_dir, a.timeout)
+        if code_fx is None or data_fx is None:
+            print(f"  fixed ({a.spock_fix}): error (exit {code_fx})\n{tail(raw_fx)}")
+            return 2
+        out_fx = data_fx.get("outcome") or {}
+        kind_fx = out_fx.get("kind", "?")
+        print(f"  fixed ({a.spock_fix}): {kind_fx} · "
+              f"{data_fx.get('distinct', '?')} distinct states, depth {data_fx.get('depth', '?')} ({secs_fx:.3f}s)")
+        spock_ok = (code_fx == 0)
+    else:
+        spock_ok = (code_cur == 0)
+    stages.append(("spock check", spock_ok, False))
+
+    # Stage 2: Optional Spock inductive proof
+    if a.spock_prove:
+        print(f"\n== 2. Spock prove ({a.spock_prove}) ==")
+        pr_args = ["prove", spock_file, "--no-cache", "--model", a.spock_prove]
+        code_pr, data_pr, raw_pr, secs_pr = run_spock_json(sp, pr_args, spock_dir, a.timeout)
+        if code_pr is None or data_pr is None:
+            print(f"  {a.spock_prove}: error (exit {code_pr})\n{tail(raw_pr)}")
+            stages.append(("spock prove", False, True))
+        else:
+            kind_pr = (data_pr.get("outcome") or {}).get("kind", "?")
+            print(f"  {a.spock_prove}: {kind_pr} · "
+                  f"{data_pr.get('proved', 0)}/{data_pr.get('obligations', 0)} obligations ({secs_pr:.3f}s)")
+            stages.append(("spock prove", code_pr == 0, False))
+
+    # Stage 3: Spock -> EveryState counterexample bridge
+    if trace_cur:
+        print(f"\n== 3. Spock -> EveryState bridge ==")
+        ok_br, br_lines, rc_br = bridge_replay(es, trace_cur, tla_spec, cfg, fix_cfg, amap, fields, a.timeout)
+        for line in br_lines:
+            print(line)
+        stages.append(("spock->everystate bridge", ok_br, rc_br == 2))
+
+    # Stage 4: EveryState TLA+ check + statechart markup
+    print(f"\n== 4. EveryState check ({ENGINE}) ==")
+    now = check_rules(es, tla_spec, cfg, a)
+    report_rules("current", cfg, now)
+    after = None
+    if fix_cfg:
+        after = check_rules(es, tla_spec, fix_cfg, a)
+        report_rules("fixed", fix_cfg, after)
+    if a.viz:
+        write_chart(a, es, tla_spec, cfg, now, after)
+    es_err = bool(after and (now["stop"] or any(r["outcome"] == "not checked" for r in now["rules"].values())))
+    es_rc = 2 if es_err else final_code(after or now)
+    stages.append(("everystate check", es_rc == 0, es_rc == 2))
+
+    # Stage 5: Optional recorded trace conformance across both engines
+    if a.trace or a.good_trace:
+        print("\n== 5. Recorded trace conformance ==")
+        tr_ok, tr_err = True, False
+        cov_flags = []
+        if req_actions:
+            cov_flags += ["--require-actions", ",".join(req_actions)]
+        if req_fields:
+            cov_flags += ["--require-fields", ",".join(req_fields)]
+        tmp_tr = tempfile.mkdtemp(prefix="pipeline-trace-")
+        try:
+            if a.trace:
+                bad_path = os.path.abspath(a.trace)
+                bad_name = os.path.basename(bad_path)
+                # Spock trace: buggy admits & breaks (12), fixed rejects (14)
+                if sp_model:
+                    c1, _, o1, s1 = run_spock_json(sp, ["trace", spock_file, bad_path, "--model", sp_model], spock_dir, a.timeout)
+                    ok1 = (c1 == 12)
+                    tr_ok = tr_ok and ok1
+                    print(f"  spock [{sp_model}] {bad_name}: {'breaks invariant (exit 12)' if ok1 else f'unexpected exit {c1}'} ({s1:.3f}s)")
+                if a.spock_fix:
+                    c2, _, o2, s2 = run_spock_json(sp, ["trace", spock_file, bad_path, "--model", a.spock_fix, *cov_flags], spock_dir, a.timeout)
+                    ok2 = (c2 == 14)
+                    tr_ok = tr_ok and ok2
+                    print(f"  spock [{a.spock_fix}] {bad_name}: {'rejected (exit 14)' if ok2 else f'unexpected exit {c2}'} ({s2:.3f}s)")
+                # EveryState conform on the same recorded trace (converted)
+                bad_es = os.path.join(tmp_tr, "bad-es.jsonl")
+                write_jsonl(spock_trace_to_everystate(read_jsonl(bad_path), action_map=amap, fields=fields), bad_es)
+                ce1, oe1, se1 = run_es_conform(es, bad_es, tla_spec, cfg, a.timeout)
+                oke1 = (ce1 == 12)
+                tr_ok = tr_ok and oke1
+                print(f"  everystate [{os.path.basename(cfg)}] {bad_name}: {'breaks invariant (exit 12)' if oke1 else f'unexpected exit {ce1}'} ({se1:.3f}s)")
+                if fix_cfg:
+                    ce2, oe2, se2 = run_es_conform(es, bad_es, tla_spec, fix_cfg, a.timeout)
+                    oke2 = (ce2 == 20)
+                    tr_ok = tr_ok and oke2
+                    print(f"  everystate [{os.path.basename(fix_cfg)}] {bad_name}: {'rejected (exit 20)' if oke2 else f'unexpected exit {ce2}'} ({se2:.3f}s)")
+            if a.good_trace:
+                good_path = os.path.abspath(a.good_trace)
+                good_name = os.path.basename(good_path)
+                target_sp = a.spock_fix or sp_model
+                sp_g_args = ["trace", spock_file, good_path, *cov_flags] + (["--model", target_sp] if target_sp else [])
+                cg, _, og, sg = run_spock_json(sp, sp_g_args, spock_dir, a.timeout)
+                okg = (cg == 0)
+                tr_ok = tr_ok and okg
+                print(f"  spock [{target_sp or 'default'}] {good_name}: {'matches (exit 0)' if okg else f'unexpected exit {cg}'} ({sg:.3f}s)")
+                good_es = os.path.join(tmp_tr, "good-es.jsonl")
+                write_jsonl(spock_trace_to_everystate(read_jsonl(good_path), action_map=amap, fields=fields), good_es)
+                target_cfg = fix_cfg or cfg
+                ceg, oeg, seg = run_es_conform(es, good_es, tla_spec, target_cfg, a.timeout)
+                okeg = (ceg == 0)
+                tr_ok = tr_ok and okeg
+                print(f"  everystate [{os.path.basename(target_cfg)}] {good_name}: {'conforms (exit 0)' if okeg else f'unexpected exit {ceg}'} ({seg:.3f}s)")
+        finally:
+            shutil.rmtree(tmp_tr, ignore_errors=True)
+        stages.append(("trace conformance", tr_ok, tr_err))
+
+    passed = sum(1 for _, ok, _ in stages if ok)
+    any_err = any(err for _, _, err in stages)
+    verdict = "PASS" if passed == len(stages) and not any_err else "FAIL"
+    print(f"\npipeline: {verdict} · {SPOCK_ENGINE} + {ENGINE} · {passed}/{len(stages)} stages ok")
+    if any_err:
+        return 2
+    return 0 if passed == len(stages) else 1
+
+
 # ---------- types ----------
 
 def spec_names(es, spec):
@@ -1077,13 +1508,62 @@ def main():
     ty.add_argument("--config")
     ty.add_argument("-o", help="write here instead of stdout")
     ty.add_argument("--timeout", type=int, default=300)
-    sub.add_parser("engine", help="print the pinned everystate binary, building it once")
+    eng = sub.add_parser("engine", help="print the pinned everystate and/or spock binary, caching once")
+    eng.add_argument("--spock", action="store_true", help="print the pinned spock binary")
+    eng.add_argument("--all", action="store_true", help="print both everystate and spock binaries")
+    br = sub.add_parser("bridge", help="export a Spock counterexample and replay it in EveryState conform")
+    br.add_argument("spock_spec", help="the .spock file")
+    br.add_argument("tla_spec", help="the .tla file")
+    br.add_argument("--model", help="Spock model to check (defaults to the spec's single model)")
+    br.add_argument("--config", help="baseline TLA+ .cfg (default SPEC.cfg)")
+    br.add_argument("--fix", help="fixed TLA+ .cfg that must reject the counterexample")
+    br.add_argument("--action-map", action="append", default=[], metavar="SPOCK=TLA",
+                    help="map Spock action name to TLA+ action name; repeat as needed")
+    br.add_argument("--fields", action="append", default=[], metavar="F1,F2",
+                    help="state fields to carry into EveryState conform (default: scalar int/bool fields)")
+    br.add_argument("-o", help="save the converted EveryState JSONL trace here")
+    br.add_argument("--timeout", type=int, default=300)
+    pl = sub.add_parser("pipeline", help="run Spock check/prove, bridge counterexample to EveryState, check TLA+ & viz, and check traces")
+    pl.add_argument("spec", help="the .tla file")
+    pl.add_argument("--spock", required=True, help="the .spock file")
+    pl.add_argument("--config", help="baseline TLA+ .cfg (default SPEC.cfg)")
+    pl.add_argument("--fix", help="fixed TLA+ .cfg")
+    pl.add_argument("--spock-model", help="baseline/buggy Spock model name")
+    pl.add_argument("--spock-fix", help="fixed Spock model name")
+    pl.add_argument("--spock-prove", help="Spock model name for unbounded inductive proof (Z3)")
+    pl.add_argument("--require-rule", action="append", default=[], metavar="NAME",
+                    help="require this inventoried INVARIANT or PROPERTY in the TLA+ config; repeat for each")
+    pl.add_argument("--chart", default="ui", help="variable mapping each actor to its statechart node (default ui)")
+    pl.add_argument("--viz", help="the statechart drawn before modeling")
+    pl.add_argument("-o", help="output chart (default CHART.checked.viz)")
+    pl.add_argument("--action-map", action="append", default=[], metavar="SPOCK=TLA",
+                    help="map Spock action name to TLA+ action name; repeat as needed")
+    pl.add_argument("--fields", action="append", default=[], metavar="F1,F2",
+                    help="state fields to carry into EveryState conform (default: scalar int/bool fields)")
+    pl.add_argument("--trace", help="known-bad recorded JSONL trace (must break baseline and be rejected by fix)")
+    pl.add_argument("--good-trace", help="known-good recorded JSONL trace (must match fixed model)")
+    pl.add_argument("--require-actions", action="append", default=[], metavar="A1,A2",
+                    help="coverage gate for spock trace: required actions")
+    pl.add_argument("--require-fields", action="append", default=[], metavar="F1,F2",
+                    help="coverage gate for spock trace: required observed state fields")
+    pl.add_argument("--timeout", type=int, default=300)
+    pl.add_argument("--graph-limit", type=int, default=20000)
     a, rest = ap.parse_known_args()
     if rest and a.cmd != "conform":
         ap.error(f"unrecognized arguments: {' '.join(rest)}")
     if a.cmd == "engine":
-        print(engine_path())
+        if a.all:
+            print(f"everystate: {engine_path()}")
+            print(f"spock: {spock_path()}")
+        elif a.spock:
+            print(spock_path())
+        else:
+            print(engine_path())
         return 0
+    if a.cmd == "bridge":
+        return cmd_bridge(a)
+    if a.cmd == "pipeline":
+        return cmd_pipeline(a)
     if a.cmd == "conform":
         return cmd_conform(a, rest)
     if a.cmd == "types":

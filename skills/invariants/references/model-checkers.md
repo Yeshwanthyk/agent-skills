@@ -11,9 +11,12 @@ Start from [`assets/tla/Skeleton.tla`](../assets/tla/Skeleton.tla) and its `.cfg
 ```sh
 python3 <invariants>/scripts/tla_chart.py run Spec.tla --require-rule Safe                       # check every rule in Spec.cfg
 python3 <invariants>/scripts/tla_chart.py run Spec.tla --require-rule Safe --viz chart.viz --fix Fixed.cfg   # and compare with the statechart
+python3 <invariants>/scripts/tla_chart.py pipeline Spec.tla --spock Spec.spock --spock-model buggy --spock-fix fixed --spock-prove any_tabs --require-rule Safe --viz chart.viz --fix Fixed.cfg
+python3 <invariants>/scripts/tla_chart.py bridge Spec.spock Spec.tla --model buggy --fix Fixed.cfg           # replay Spock's counterexample in EveryState
 python3 <invariants>/scripts/tla_chart.py types Spec.tla -o spec.types.ts     # types for the code's trace lines
 python3 <invariants>/scripts/tla_chart.py conform run.jsonl Spec.tla          # is this recorded run a behavior of the spec?
-python3 <invariants>/scripts/test_tla_chart.py                               # after editing the script
+python3 <invariants>/scripts/tla_chart.py engine --all                        # print pinned everystate and spock binaries
+python3 <invariants>/scripts/test_tla_chart.py                                # after editing the script
 ```
 
 The runner builds the pinned release once with `git` and `cargo`, then caches it. For a prebuilt binary, set `EVERYSTATE` to an executable reporting the same release. On exit 3 (`SETUP NEEDED`), show the suggested fix and ask before installing anything.
@@ -68,6 +71,18 @@ With `--viz`, the script asks for the full state graph (`-dump dot,actionlabels`
 An undrawn step means the code can do something the reader never agreed to: draw it, or find why the code allows it. An arrow the model never takes is a story the code cannot produce, or a part of the code the model leaves out. Both go in the hand-off. With `SYMMETRY` or `VIEW`, the checker stores one state for each class, and the graph shows that one. Above `--graph-limit` states (default 20,000), the script checks stories with one witness run each (`~(end predicate)` as an invariant), judges only the shortest witness against the drawn path, and skips the arrow comparison, and it says so. Render the output with [viz](../../viz/SKILL.md). The script exits 0 when every rule of the final model holds, 1 when one breaks, and 2 on an error or a rule not checked.
 
 Source: [EveryState v0.4.1](https://github.com/mattzcarey/everystate/tree/v0.4.1).
+
+## Spock
+
+Use [Spock](https://spock.leostera.dev/) when the project has a `.spock` spec or the user asks for a typed port. Spock 0.13.0 requires a native `.spock` file. Port the TLA+ state, guards, actions, bounds, and properties together, and compare the verdicts and a known counterexample before relying on the port. The [TLA+ translation table](https://github.com/leostera/spock/blob/v0.13.0/README.md#coming-from-tla) maps the constructs.
+
+`tla_chart.py` caches the pinned `spock 0.13.0` release binary under `~/.cache/spock/v0.13.0` (verified by SHA-256, or override with `$SPOCK`) and ties Spock directly into EveryState:
+
+- `tla_chart.py pipeline Spec.tla --spock Spec.spock ...` runs the unified pipeline in one command: Spock finite checks (`--spock-model`, `--spock-fix`), optional unbounded inductive proof (`--spock-prove` with Z3), automatic Spock-to-EveryState counterexample bridge (`everystate conform` against baseline and `--fix`), EveryState TLA+ rule checks + statechart markup (`--viz`), and optional recorded trace verification (`--trace`, `--good-trace`) across both engines.
+- `tla_chart.py bridge Spec.spock Spec.tla --model buggy --fix Fixed.cfg` exports Spock's shortest counterexample, maps Spock actions (`State::snake_case` → `PascalCase`, overridable with `--action-map`) and observed state (`--fields`), and replays it in `everystate conform` against both TLA+ configs.
+- Standalone Spock commands: `spock check Spec.spock --model NAME`, `spock prove Spec.spock --model NAME` (inductive safety via Z3), `spock trace Spec.spock run.jsonl --model NAME` (with `--require-actions` and `--require-fields`), and `spock test Spec.spock`.
+
+The [two-tab gift-card example](../assets/tla/giftcard/README.md#unified-spock--everystate-pipeline) runs the full unified pipeline end to end.
 
 ## Sizing
 

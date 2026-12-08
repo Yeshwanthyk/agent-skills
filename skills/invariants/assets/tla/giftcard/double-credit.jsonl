@@ -1,0 +1,5 @@
+{"state":{"credits":0}}
+{"action":"press","args":["t1"]}
+{"action":"press","args":["t2"]}
+{"action":"answer","args":["t1"],"state":{"credits":1}}
+{"action":"answer","args":["t2"],"state":{"credits":2}}

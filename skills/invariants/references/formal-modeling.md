@@ -26,12 +26,13 @@ Keep the model at the smallest boundary that contains the invariant.
 
 ## Choose the tool
 
-For reachable states, transition orderings, and progress, use TLA+ with EveryState. The other tools below answer different questions about code or mathematical proofs. Read only the matching reference.
+For reachable states, transition orderings, and progress, use TLA+ with EveryState. For a native Spock spec or a requested typed port, follow [Spock](model-checkers.md#spock). The other tools below answer different questions about code or mathematical proofs. Read only the matching reference.
 
 | Property shape | Tool | First command | The counterexample | On the statechart |
 | --- | --- | --- | --- | --- |
 | Bad ordering in a user-facing flow, a race, a retry, recovery | **TLA+ / EveryState** ([model-checkers](model-checkers.md)) | `tla_chart.py run Spec.tla --require-rule Safe --viz chart.viz` | Shortest trace, one numbered step per action: actor, action, node hop, changed variables | A `!` path along the hops, ending at the `fails:` harm node; the runner writes it |
 | Progress: a request eventually completes, nothing waits forever | **TLA+ / EveryState** with fairness (`PROPERTY` in the cfg) | `tla_chart.py run Spec.tla --require-rule EventuallyDone` | A lasso: steps, then "back to state k" repeating | A `!` path ending at the node the user waits on, narrated as a loop |
+| A project uses a typed Spock model, or pairs a Spock port with TLA+ / EveryState | **Spock + EveryState** ([model-checkers](model-checkers.md#spock)) | `tla_chart.py pipeline Spec.tla --spock Spec.spock --spock-model buggy --spock-fix fixed --require-rule Safe --viz chart.viz --fix Fixed.cfg` (or `spock check Spec.spock --model NAME`) | Shortest failing behavior for the selected instance, automatically replayed in EveryState | Marked by `tla_chart.py pipeline` on `chart.checked.viz`, or by hand from a standalone Spock trace |
 | A Rust transition function keeps the invariant for every state and event | **Kani** ([code-verifiers](code-verifiers.md)) | `cargo kani --harness step_keeps_invariant` | `VERIFICATION:- FAILED`, the failed assertion, and with `--concrete-playback=print` the concrete state and event as a unit test | One `!` edge: from the state's node, on the event, to the harm node |
 | A pure function or algorithm holds for every input and length, or an executable spec is needed as an oracle | **Lean 4** ([lean](lean.md)) | `lake build` | No trace: a goal that does not close | Nothing to draw; a clean check leaves the stories plain, with no bound |
 
@@ -39,7 +40,7 @@ Two tools have no row. **Bend** ([bend-lang.com](https://bend-lang.com/), 2.0.38
 
 When no verifier runs on the code's language, say so, and test the real code with generated inputs (the Property branch) rather than a hand model of the function.
 
-For a state machine, find counterexamples with a model checker first. A model checker returns a trace; a failed proof returns none. Move to Lean when the model checks clean and a guarantee beyond the bound is worth the proof effort.
+For a state machine, look for reachable counterexamples with a model checker first. For a guarantee beyond the bound, use Spock's inductive proof when the property fits, or choose a proof tool such as Lean. An induction failure can describe an unreachable state. Check reachability before reporting a defect.
 
 ## Feed generated tests
 
@@ -49,7 +50,7 @@ A model verdict applies to the model. Generated tests compare the code with it o
 
 1. **Invariant as oracle.** Each named invariant becomes the assertion in the step 2 record. A stateful property test checks it against the real entry point after each transition, with the operation alphabet taken from the model's transitions.
 2. **Counterexample as regression.** Translate each counterexample trace into concrete operations and replay it on the real code. A replay that fails is the irrefutable proof of the defect and becomes a regression case in the ordinary suite. A trace that does not replay is a modeling gap: fix the model before trusting its other results.
-3. **Model as differential oracle.** When the model is executable (a Lean model compiled with `lake build`), generate inputs or traces, run them through both model and code, and compare results at each step. This is the conformance check, and it catches model drift that proofs cannot. For TLA+, run it the other way: an integration test logs one JSON line per model step from the code, and `tla_chart.py conform run.jsonl Spec.tla` checks the run is a behavior of the spec (exit 0), names the first line it is not (20), or says the spec allows the run and the run breaks an invariant (12). A replayed counterexample (item 2) logged this way must exit 20 against the fixed cfg.
+3. **Model as differential oracle.** When the model is executable (a Lean model compiled with `lake build`), generate inputs or traces, run them through both model and code, and compare results at each step. For a state model, have the integration test log one JSON line per code transition. The matching [trace checker](model-checkers.md) reports whether the spec admits the observed run, where it first diverges, or which property an admitted run breaks. Replay the original failing observations against the fixed model and check where it rejects them.
 4. **Spec as type source.** For TLA+, `tla_chart.py types Spec.tla -o <area>.types.ts` writes the actions, variables and reachable values as TypeScript. Type the logging call from item 3 and every switch over a modeled state against it, with a `never` default, so a renamed action, an unmodeled value, or an unhandled state fails the compile. Regenerate it in the same change as the spec. See [model-checkers](model-checkers.md#check-the-code-against-the-model).
 5. **One harness, several engines.** A code-level verifier harness that takes symbolic input can often also run as a property test and a fuzz target. See [code-verifiers.md](code-verifiers.md).
 6. **Disagreement is classified.** When generated tests and the model disagree, decide whether the model, the code, or the harness is wrong before changing any of them.

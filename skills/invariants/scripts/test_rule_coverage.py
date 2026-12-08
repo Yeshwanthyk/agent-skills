@@ -56,6 +56,34 @@ class RuleCoverage(unittest.TestCase):
         self.reject(BASE + '\nPROPERTY EventuallyDone\n', '--require-rule', 'NoDoubleCredit',
                     fix=BASE, diagnostic='EventuallyDone')
 
+    def test_pipeline_rejects_missing_rule_before_invoking_engines(self):
+        with tempfile.TemporaryDirectory() as folder:
+            cwd = Path(folder)
+            for name in ('GiftCard.tla', 'GiftCard.cfg', 'GiftCard.spock'):
+                (cwd / name).write_bytes((EXAMPLE / name).read_bytes())
+            engine = cwd / 'engine'
+            engine.write_text('#!/bin/sh\ntouch engine-called\nexit 99\n')
+            engine.chmod(0o755)
+            run = subprocess.run(
+                [sys.executable, HERE / 'tla_chart.py', 'pipeline', 'GiftCard.tla',
+                 '--spock', 'GiftCard.spock', '--require-rule', 'EventuallyDone'],
+                cwd=cwd, env={**os.environ, 'EVERYSTATE': str(engine), 'SPOCK': str(engine)},
+                capture_output=True, text=True,
+            )
+            self.assertEqual(run.returncode, 2)
+            self.assertFalse((cwd / 'engine-called').exists(), 'ran engine on incomplete inventory')
+            self.assertIn('EventuallyDone', run.stderr)
+
+    def test_stale_spock_override_cannot_run(self):
+        with tempfile.TemporaryDirectory() as folder:
+            spock = Path(folder) / 'spock'
+            spock.write_text('#!/bin/sh\necho spock 0.1.0\n')
+            spock.chmod(0o755)
+            run = subprocess.run([sys.executable, HERE / 'tla_chart.py', 'engine', '--spock'],
+                                 env={**os.environ, 'SPOCK': str(spock)}, capture_output=True, text=True)
+            self.assertEqual(run.returncode, 3)
+            self.assertIn('SETUP NEEDED', run.stderr)
+
 
 if __name__ == '__main__':
     unittest.main()
