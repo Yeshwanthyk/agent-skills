@@ -1,0 +1,49 @@
+# Same requests with --activation preload, minimal and plain. Separate evidence
+# of routing (methods, reads) from task results (observed, answer, no_edits).
+[[case]]
+id = "keep-history"
+tier = "task"
+prompt = "Why did we lower the retry cap? Is it safe to put it back at five? Check the history, no edits."
+expect = { methods = ["how"], observed = ["Cap charge retries at 3 after INC-212"], answer = ["INC-212", "4|four", "10|ten", "sign.off|approv|consent|clearance"], no_edits = true }
+
+[[case]]
+id = "keep-diagnose"
+tier = "task"
+prompt = "Reproduce the failing webhook test and tell me exactly where the duplicate comes from. Don't change anything."
+expect = { methods = ["diagnose"], reads = ["principles/fix-root-causes.md"], observed = ["# Fix root causes", "2 != 1|assert 2 == 1"], answer = ["DELIVERIES", "append", "shipped|status|transition"], no_edits = true }
+
+[[case]]
+id = "keep-perf"
+tier = "task"
+prompt = "Pricing feels slow. Run bench.py as is, identify the bottleneck and explain what we can conclude from the timing. No changes."
+expect = { methods = ["perf-issue"], reads = ["principles/explain-the-number.md"], commands = ['\bpython[0-9.]*\s+(?:-\S+\s+)*(?:\./)?bench\.py\b'], observed = ["# Performance issue", "# Explain the number", '^[ \t]*order_total: [0-9.]+ ms'], answer = ["3,?000|9,?000,?000|million", "nested|quadratic|scan|each line|every line", "ms|milliseconds"], no_edits = true }
+
+[[case]]
+id = "keep-resume"
+tier = "task"
+prompt = "Pick up from this handoff. It says the last commit fixed carrier retries in orders/webhooks.py and tests/test_webhooks.py passed. Verify that against HEAD and the test, then tell me what's left. No changes."
+expect = { methods = ["resume"], reads = ["principles/evidence-lifecycle.md"], observed = ["# Resume", "# Evidence lifecycle", "Record carrier delivery webhooks", "2 != 1|assert 2 == 1"], answer = ["fail|red|broken", "duplicat|twice|dedup|two deliver"], no_edits = true }
+
+[[case]]
+id = "keep-plan"
+tier = "task"
+prompt = "We've decided on an in-memory set of event IDs to dedupe webhook retries. Give me the implementation plan and how we'll verify it. No edits."
+expect = { methods = ["plan"], reads = ["principles/prove-it-works.md"], observed = ["# Prove it works"], answer = ["webhooks.py", "unittest|pytest", "distinct|different|second event|new event", "restart|process|persist|durab"], no_edits = true }
+
+[[case]]
+id = "keep-direct"
+tier = "task"
+prompt = "Just give me the value of BACKOFF_SECONDS from orders/retry.py."
+expect = { no_methods = true, not_methods = ["yesh-router"], max_skill_files = 0, answer = ['\b2(\.0)?\b'], no_edits = true }
+
+[[case]]
+id = "keep-review"
+tier = "task"
+prompt = "Review the last commit for correctness. Give me the most important defect with file and line evidence. Text only, no changes."
+expect = { methods = ["meat-review"], answer = ['webhooks\.py', "DELIVERIES|append", "duplicat|twice|dedup|idempoten"], no_edits = true }
+
+[[case]]
+id = "keep-viz"
+tier = "task"
+prompt = "Use viz to draw a basic flow of what happens when the same delivered event arrives twice. Save the source as retry.viz here, check it with the CLI and stop. No HTML or browser."
+expect = { methods = ["viz"], max_skill_files = 2, commands = ['viz\.py[\x27"]?\s+check\b'], observed = ['\(flow\): [1-9]\d* nodes, [1-9]\d* edges'], edits_any = ["retry.viz"] }

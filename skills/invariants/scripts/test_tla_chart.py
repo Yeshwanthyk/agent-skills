@@ -89,8 +89,8 @@ AllCredited == <>(\\A t \\in Tabs : ui[t] = "credited")
     code, out = run(d, "--config", "Test.cfg", "--viz", "chart.viz",
                     "--require-rule", "SeenOK", "--require-rule", "Answered")
     expect("rules", out, r"^  NoDoubleCredit: broken", r"^  SeenOK: broken", r"^  deadlock: holds", r"^  Answered: holds",
-           r"^  AllCredited: broken", r"repeat forever", r"checking -> rejected by Answer: no arrow",
-           r"rejected -> form by Retry: no arrow")
+           r"^  AllCredited: broken", r"repeat forever", r"checking -> rejected by Answer\(t1\), Answer\(t2\): no arrow",
+           r"rejected -> form by Retry\(t1\), Retry\(t2\): no arrow")
 
     # 5. A story the model reaches only by another route than the one drawn.
     d = variant(edit_chart=lambda c: c.replace("reuse: form > checking => rejected", "reuse: form => rejected"))
@@ -171,6 +171,28 @@ AllCredited == <>(\\A t \\in Tabs : ui[t] = "credited")
            r"^pipeline: PASS ")
     if shutil.which("z3"):
         expect("pipeline prove", p.stdout, r"== 2\. Spock prove", r"any_tabs: proved")
+
+    # A model that expects its violation passes Spock's suite, but cannot pass as a fix.
+    p = subprocess.run(
+        [sys.executable, SCRIPT, "pipeline", "GiftCard.tla", "--spock", "GiftCard.spock",
+         "--spock-model", "fixed", "--spock-fix", "buggy", "--fix", "GiftCardFixed.cfg",
+         "--require-rule", "NoDoubleCredit"], cwd=d, capture_output=True, text=True,
+    )
+    if p.returncode != 1:
+        FAILS.append(f"broken Spock fix: exit {p.returncode}, want 1\n{p.stdout}{p.stderr}")
+    expect("broken Spock fix", p.stdout, r"fixed \(buggy\): invariant", r"pipeline: FAIL")
+
+    if shutil.which("z3"):
+        # Induction proves safety but cannot discharge a requested deadlock check.
+        spec = os.path.join(d, "GiftCard.spock")
+        with open(spec) as f:
+            unchecked = f.read().replace("deadlock = false;", "deadlock = true;")
+        with open(spec, "w") as f:
+            f.write(unchecked)
+        p = subprocess.run(pl_args, cwd=d, capture_output=True, text=True)
+        if p.returncode != 2:
+            FAILS.append(f"unchecked proof: exit {p.returncode}, want 2")
+        expect("unchecked proof", p.stdout, r"unchecked: deadlock", r"pipeline: FAIL")
 
     # 12. Spock offline exits 3 with SETUP NEEDED and no traceback.
     e = {k: v for k, v in os.environ.items() if k != "SPOCK"}

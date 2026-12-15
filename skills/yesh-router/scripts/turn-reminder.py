@@ -1,17 +1,9 @@
 #!/usr/bin/env python3
-"""UserPromptSubmit hook: re-anchor the powerball header on each real user message.
+"""Claude UserPromptSubmit reminder installed by scripts/build-mode.py."""
+import json
+import sys
 
-It does not pick a method; the model matches Triggers itself. It only reminds the
-model to do so, because the router text loses salience deep into long threads.
-Claude Code records the line as hook_additional_context in the session jsonl, so the
-session audit can tell hook-on turns apart. scripts/build-mode.py installs it.
-"""
-import json, sys
-
-REMINDER = ("powerball: if this message is a new ask (a task, bug, status, PR, research), "
-            "open the matching method file, then start with `Method:` and `Plan: … · ends:`; "
-            "otherwise continue the current Plan. Before ending, close every ask in the message: "
-            "done with evidence, or not done and why.")
+REMINDER = "powerball: Match new asks to Triggers. Continue work already in scope."
 SKIP = ("<task-notification", "This session is being continued", "<command-")
 
 try:

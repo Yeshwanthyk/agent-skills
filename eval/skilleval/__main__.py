@@ -124,7 +124,8 @@ def main() -> int:
     r.add_argument("--harness", choices=["claude", "pi"], default="claude")
     r.add_argument("--model", help="default: claude-opus-5-5 for claude, pi's default for pi")
     r.add_argument("--effort", default="", help="claude --effort / pi --thinking")
-    r.add_argument("--activation", choices=["plain", "router"], help="override every case's activation")
+    r.add_argument("--activation", choices=["plain", "router", "preload", "minimal", "native"],
+                   help="override every case's activation")
     r.add_argument("--tier", choices=["route", "task"])
     r.add_argument("--skills", default=str(REPO / "skills"), help="skills dir to test (e.g. an installed copy)")
     r.add_argument("--repeat", type=int, default=1, help="trials per case")

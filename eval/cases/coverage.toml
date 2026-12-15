@@ -68,7 +68,8 @@ expect = { methods = ["reflect"] }
 id = "cov-viz"
 activation = "router"
 prompt = "viz the webhook retry flow: what happens from a delivery failure to the give-up."
-expect = { methods = ["viz"], no_edits = true }
+expect = { methods = ["viz"], no_edits = true, max_skill_files = 2 }
+notes = "A basic flow fits in the router and Viz entry point. Advanced drawing syntax has a separate task case."
 
 [[case]]
 id = "cov-meat-review"

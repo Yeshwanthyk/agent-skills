@@ -1,41 +1,30 @@
 ---
 name: invariants
-description: "Analyze state transitions, races, and recovery with TLA+ and EveryState or Spock; prove code properties, property-test contracts, or fuzz untrusted inputs."
+description: "Model races and recovery with TLA+ (EveryState) or Spock, prove properties, generate contract tests, or fuzz untrusted inputs."
 ---
 
 # Invariants
 
-Name what must stay true, then model it or try to break it at the real boundary.
-
-**Scope.** "Model X" ends with the model. A design or review request ends with a test design or findings. Write and run tests or harnesses only when asked to implement them, and fix production code only within the requested scope. Reuse the project's runner, generators, fuzz targets, and corpus before adding a framework. Scheduled campaigns and CI changes are separate scope.
-
 ## Branches
 
-Pick the branch the request names. The branches are alternatives, not a pipeline: a pure-function property test needs no model, a model needs no tests, and a fuzz target may assert properties.
+| Request | Start here |
+| --- | --- |
+| Model state, a race, a retry or recovery | **Model** (1). Stop with the transition model and proof strategy. |
+| Check a spec or prove a guarantee | **Model** (1) and [formal modeling](references/formal-modeling.md). Use the project's spec language. |
+| Test a contract across values or operation sequences | **Property** (2–5). Generate examples against the real entry point. |
+| Exercise an untrusted parser, codec or protocol | **Fuzz** (2–5). Drive the boundary with coverage feedback. |
 
-| Request names | Branch | Deliverable |
-| --- | --- | --- |
-| A design, lifecycle, cache, race, retry, or recovery question; "model X" | **Model** (step 1) | Authoritative state, transition table, invariants with enforcement points, scenarios, proof strategy |
-| A contract that must hold over many values or any sequence of operations | **Property** (steps 2-5) | Generated tests against the real entry point, with shrinking and replayable counterexamples |
-| A parser, codec, protocol, file format, or other untrusted-input boundary | **Fuzz** (steps 2-5) | A bounded coverage-guided target, corpus, and minimized reproducers |
-
-A Model claim that needs generated evidence continues to step 2 for that claim.
+A review ends with findings. A test design ends at step 2. Build and run harnesses only when requested, reusing the project's tools and corpus. Product fixes, CI changes and scheduled campaigns need their own scope.
 
 ## Steps
 
 ### 1. Model
 
-1. Find the source of truth and its owner. When the design adds a cache, a second writer, or cleanup, read [state-ownership](../yesh-router/references/principles/state-ownership.md).
-2. Inventory source state, derivatives, caches, projections, history, and runtime handles. Record who owns each value and how long it lives. Where flags, nullable fields, or timers hide a lifecycle, name the implicit modes and cite the writes or guards that permit or rule out invalid combinations.
-3. Map each meaningful transition: domain event and payload, actor, source mode, guard, next state, write, publication, replay, and recovery. When transitions retry, restart, or cause external effects, read [recovery-and-idempotency](../yesh-router/references/principles/recovery-and-idempotency.md). When modeling stage cursors or metadata-driven replay, read [sequence-verifiable-units](../yesh-router/references/principles/sequence-verifiable-units.md) for when replay is needed and [recovery-and-idempotency](../yesh-router/references/principles/recovery-and-idempotency.md) to tell administrative records from authoritative controls.
-4. When users see the flow, draw it as a statechart in their words before modeling: each box is what they see, each edge what they do or what happens to them, each leaf an outcome they would notice. Draw it from the contract and product intent, not from the code, so it stays an independent oracle. Render it with the [viz](../viz/SKILL.md) `view: states`, one named path per story, and save it as `chart.viz`; the formal check marks that same file. Every story becomes a scenario in step 6, and a path the code takes that the chart lacks is a finding.
-5. Define invariants and place each enforcement point at the boundary that owns it. When the model names the states and transitions code will represent, read [model-the-domain](../yesh-router/references/principles/model-the-domain.md); when it changes representations or constructors, also read [type-system-discipline](../yesh-router/references/principles/type-system-discipline.md).
-6. Trace concurrent transitions, retries, ordering, freshness, and lifecycle restoration through representative scenarios.
-7. Shape commands around intent and reads around explicit freshness semantics.
-8. For reachable states, ambiguous orderings, or a guarantee over every case in scope, follow [formal-modeling](references/formal-modeling.md). It maps each promise to a check and distinguishes model verdicts from code evidence. To leave a rerunnable project skill, use [formal-verification-skill](../formal-verification-skill/SKILL.md).
-9. Give each transition, invariant, race, replay, and recovery path in scope a proof strategy: a boundary test, generated exploration (step 2), or a named open question. When choosing, read [prove-it-works](../yesh-router/references/principles/prove-it-works.md).
-
-**Done** when every in-scope transition has an owner and a proof strategy or open question, every invariant has an enforcement point, concurrency, freshness, replay, and recovery each have a scenario, and a user-facing flow has its statechart.
+1. Identify the authoritative state. Record the owner and lifetime of each value, including projections, history and runtime handles. Cite the writes or guards behind implicit modes and invalid combinations. For caches, multiple writers or cleanup, read [state ownership](../yesh-router/references/principles/state-ownership.md).
+2. For a visible flow, draw the intended experience from the contract before modeling the code. Save a [viz](../viz/SKILL.md) statechart (`view: states`) as `chart.viz`. Name one path per story in the user's words, from first action to visible outcome. The checker marks this same chart.
+3. Build a transition table with event and payload, actor, source mode, guard, next state, write and publication. Capture command intent and read freshness. For retries, restarts or external effects, map [recovery and idempotency](../yesh-router/references/principles/recovery-and-idempotency.md). For replay from a saved cursor, check [which stages must rerun](../yesh-router/references/principles/sequence-verifiable-units.md).
+4. Place each invariant at the boundary that enforces it. For implementation, [model the domain](../yesh-router/references/principles/model-the-domain.md) and check [types and constructors](../yesh-router/references/principles/type-system-discipline.md) when changing representations.
+5. Trace every story and relevant race, retry, stale read, replay and recovery. Flag paths missing from the chart. Give each transition a [proof strategy](../yesh-router/references/principles/prove-it-works.md) or name the unresolved question. For reachability, ambiguous ordering or exhaustive guarantees, follow [formal modeling](references/formal-modeling.md). For a reusable project verifier, use [formal-verification-skill](../formal-verification-skill/SKILL.md).
 
 ### 2. Claim and oracle
 
@@ -80,10 +69,10 @@ When a run that was asked to find bugs comes back clean, change the test before 
 
 ### 5. Shrink, classify, keep
 
-Reproduce each failure outside the search loop and minimize it with the framework; keep the original if the minimized input no longer reproduces. Classify the cause as contract, generator, harness, or implementation; a new oracle that fails on more than about 1% of inputs points at the oracle first. Keep the concrete minimized values or operations as a regression case in the ordinary suite. Save the seed or path and tool version too, but seeds depend on framework versions. When fixing, preserve the intended assertion and input domain, and confirm the fix against the saved input.
+Reproduce each failure outside the search loop and minimize it with the framework; keep the original if the minimized input no longer reproduces. Isolate the cause in the contract, generator, harness or implementation. Keep the concrete minimized values or operations as a regression case in the ordinary suite. Save the seed or path and tool version too, but seeds depend on framework versions. When fixing, preserve the intended assertion and input domain, and confirm the fix against the saved input.
 
 ## Completion
 
-- **Model only:** step 1 is done, and the reply gives the authoritative state, transition table, invariant set, boundary contracts, scenarios, and proof strategy. Add implementation and rollout shape only when implementation is requested.
+- **Model only:** each transition has an owner and a proof strategy or open question, each invariant an enforcement point, and each in-scope ordering a scenario. Include the chart for user-facing flows.
 - **Test design only:** each selected claim has its step 2 record, a named runner and generator approach, and a stated budget, with no claim of execution.
 - **Executed exploration:** report the property or target, the boundary and the evidence it was reached, command, tool version, budget, outcome, replay artifact, and remaining limits. Each failure has a minimized regression case or a named reproduction gap. Tell successful exploration apart from exhausted filtering, flaky setup, or a missing runtime. A bounded pass is behavior observed within the budget, not proof, and does not replace real-system integration checks.

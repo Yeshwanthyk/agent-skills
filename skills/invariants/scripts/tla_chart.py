@@ -51,22 +51,22 @@ import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
 
-VERSION = "6"  # bump on a behavior change; a verify skill that copies this file records it
+VERSION = "7"  # bump on a behavior change; a verify skill that copies this file records it
 ES_REPO = "https://github.com/mattzcarey/everystate"
-ES_COMMIT = "28fd7c5f9069a021b7a9702007e2f2b054a789fb"  # EveryState v0.4.1
-ES_VERSION = "0.4.1"
+ES_COMMIT = "e89e0c57b6edce0baa0879da4561049cced9deaf"
+ES_VERSION = "0.4.12"
 ENGINE = f"everystate {ES_VERSION} ({ES_COMMIT[:7]})"
-SPOCK_VERSION = "0.13.0"
+SPOCK_VERSION = "0.18.0"
 SPOCK_ENGINE = f"spock {SPOCK_VERSION}"
 SPOCK_RELEASE = f"https://github.com/leostera/spock/releases/download/v{SPOCK_VERSION}"
 SPOCK_ASSETS = {
-    ("darwin", "arm64"): ("spock-aarch64-apple-darwin.tar.gz", "f3f295a930289638637a91cd6870f14bbe94c718957e8858905cc8a118b4f147"),
-    ("darwin", "x86_64"): ("spock-x86_64-apple-darwin.tar.gz", "4c83ce3391c78ccb37fcb3a07e40a8b8454c0eaa4f988c0c6408d38e874af93e"),
-    ("linux", "aarch64"): ("spock-aarch64-unknown-linux-musl.tar.gz", "4bd6b9387ee45ecf392688ae3e8c53a33c140908ea7500fce2d76a7cf4d5bee4"),
-    ("linux", "arm64"): ("spock-aarch64-unknown-linux-musl.tar.gz", "4bd6b9387ee45ecf392688ae3e8c53a33c140908ea7500fce2d76a7cf4d5bee4"),
-    ("linux", "x86_64"): ("spock-x86_64-unknown-linux-musl.tar.gz", "39376294f2be3d9941abfba63be657b356c8475687f0330fe99413e66aaba8d2"),
-    ("win32", "amd64"): ("spock-x86_64-pc-windows-msvc.zip", "2c780ffb67f369ec179cdee473ac3aa6afce3cb914496d3537e13766eef611c2"),
-    ("win32", "x86_64"): ("spock-x86_64-pc-windows-msvc.zip", "2c780ffb67f369ec179cdee473ac3aa6afce3cb914496d3537e13766eef611c2"),
+    ("darwin", "arm64"): ("spock-aarch64-apple-darwin.tar.gz", "cb3fd0a39edd98c1d041ace0ef5afedc836e6079f7145d88aea2ce55d37ec4c0"),
+    ("darwin", "x86_64"): ("spock-x86_64-apple-darwin.tar.gz", "ba2502f7e40ccceae4c48b4b1503f4e3addae9ec8d038f0e507ed60f7f79dab5"),
+    ("linux", "aarch64"): ("spock-aarch64-unknown-linux-musl.tar.gz", "a376ca271aed22c96e4f0fa9ac8600385dcd2c19b7c4e568f46ba27d8978a972"),
+    ("linux", "arm64"): ("spock-aarch64-unknown-linux-musl.tar.gz", "a376ca271aed22c96e4f0fa9ac8600385dcd2c19b7c4e568f46ba27d8978a972"),
+    ("linux", "x86_64"): ("spock-x86_64-unknown-linux-musl.tar.gz", "f7ae5ca79a7386361ebc39b60920ed438e6a8679867cfeaae2e8efba856f08ee"),
+    ("win32", "amd64"): ("spock-x86_64-pc-windows-msvc.zip", "371fd5cbea2efc034c9e9fc773af25d9eec06112af49e1ed5d7312880ed23e92"),
+    ("win32", "x86_64"): ("spock-x86_64-pc-windows-msvc.zip", "371fd5cbea2efc034c9e9fc773af25d9eec06112af49e1ed5d7312880ed23e92"),
 }
 HERE = os.path.dirname(os.path.abspath(__file__))
 VIZ_PY = os.path.join(HERE, "..", "..", "viz", "scripts", "viz.py")
@@ -339,6 +339,10 @@ def parse_trace(out):
         if m:
             flush()
             head = m.group(2).strip()
+            if head == "Stuttering" and states:
+                loop = len(states)
+                cur = None
+                continue
             am = re.match(r"<([\w!]+)(\(.*?\))?(?: line .*)?>", head)
             action = "init" if "Initial predicate" in head else am.group(1) if am else head
             cur = {"action": action, "args": (am.group(2) or "").strip("()") if am else "", "vars": {}}
@@ -360,9 +364,11 @@ def parse_trace(out):
 
 
 def violated_name(out):
-    m = re.search(r"Error: (?:Invariant|Action property|Temporal properties were) (\S+)? ?(?:is )?violated", out)
+    m = re.search(r"Error: (?:Invariant|Action property|Temporal property) (\S+) (?:is|was) violated", out)
     if m:
-        return m.group(1) or "a temporal property"
+        return m.group(1)
+    if "Temporal properties were violated" in out:
+        return "a temporal property"
     if "Deadlock reached" in out:
         return DEADLOCK
     m = re.search(r"Error: (?:The )?(?:first argument of )?Assert", out)
@@ -455,9 +461,9 @@ def check_rules(es, spec, cfg, a):
                 for n in names:
                     verdicts[n] = {"outcome": "holds", "secs": secs}
                 break
-            name = violated_name(out)
-            if code in (11, 12, 13) and name:
-                name = prop if code == 13 else name
+            # Each progress run selects exactly one property, even if the diagnostic omits its name.
+            name = prop if code == 13 else violated_name(out)
+            if code in (11, 12, 13) and name in names:
                 states, loop = parse_trace(out)
                 verdicts[name] = {"outcome": "broken", "states": states, "loop": loop,
                                   "steps": walk(states, a.chart), "secs": secs}
@@ -562,7 +568,9 @@ def print_steps(steps, loop=None, indent="  "):
         move = f"{s['src']} -> {s['dst']}" if s["src"] != s["dst"] else f"stays on {s['dst']}"
         extra = f"   ({'; '.join(s['changed'])})" if s["changed"] else ""
         print(f"{indent}{i}. {s['actor']} {s['action']}: {move}{extra}")
-    if loop:
+    if loop == len(steps) + 1:
+        print(f"{indent}... the final state repeats forever (stuttering)")
+    elif loop:
         print(f"{indent}... and from there the last {len(steps) - loop + 1} steps repeat forever")
 
 
@@ -997,6 +1005,8 @@ def write_chart(a, es, spec, cfg, now, after):
                 add.append(f"!{hop} | {s['actor']} | {note}")
             story = ", then ".join(f"{s['actor']} {s['action']}" for s in r["steps"])
             loop = " The last steps repeat forever." if r["loop"] else ""
+            if r["loop"] == len(r["states"]):
+                loop = " The final state repeats forever."
             cx = ("cx_fixed_" if label == "fixed" else "cx_") + re.sub(r"\W", "_", rule)
             chain = " > ".join(path) if path != [harm] else path[0]
             add.append(f"!{cx}: {chain} => {harm} | {label} counterexample | {story}: {rule} fails.{loop}")
@@ -1106,6 +1116,8 @@ def read_jsonl(path):
 def run_spock_json(spock_bin, args, cwd, timeout):
     """Run spock with --json; return (exit_code_or_None, parsed_dict_or_None, combined_output, seconds)."""
     cmd = [spock_bin, *args, "--json"]
+    if args[0] in ("check", "prove"):
+        cmd.append("--ignore-expect")  # A known violation must still fail as a proposed fix.
     t0 = time.time()
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, cwd=cwd, timeout=timeout)
@@ -1116,6 +1128,11 @@ def run_spock_json(spock_bin, args, cwd, timeout):
                 data = json.loads(p.stdout)
             except json.JSONDecodeError:
                 data = None
+        if args[0] in ("check", "prove") and data:
+            if data.get("unchecked"):
+                return p.returncode, None, "unchecked: " + ", ".join(data["unchecked"]), secs
+            if data.get("outcome", {}).get("kind") == "proved" and not data.get("obligations"):
+                return p.returncode, None, "empty proof scope", secs
         return p.returncode, data, p.stdout + p.stderr, secs
     except subprocess.TimeoutExpired as e:
         out = (e.stdout or b"").decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
@@ -1483,7 +1500,7 @@ def cmd_types(a):
 def main():
     sys.stdout.reconfigure(line_buffering=True)
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--version", action="version", version=f"tla_chart {VERSION} ({ENGINE})")
+    ap.add_argument("--version", action="version", version=f"tla_chart {VERSION} ({ENGINE}, {SPOCK_ENGINE})")
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run")
     r.add_argument("spec")

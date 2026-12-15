@@ -1,6 +1,6 @@
 ---
 name: extract-taste
-description: 'Turn any visual reference (a website, image, video or app) into a canvas of its taste in real code: palette, fonts, type scale, signature moment and key elements, for an agent to build from. Use when asked to extract, capture or study a style, to build "in the style of" something, or when building with a canvas already in taste/.'
+description: "Extract a design canvas from a visual reference, build in its style or use an existing taste/ canvas."
 ---
 
 # Extract taste

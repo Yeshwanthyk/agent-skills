@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import re
+import runpy
 import shutil
 import subprocess
 import tempfile
@@ -26,6 +27,7 @@ from .grade import grade
 EVAL_DIR = Path(__file__).resolve().parent.parent
 REPO = EVAL_DIR.parent
 ROUTER_PREFIX = "Use yesh-router. "
+MINIMAL_MODE = "For nontrivial work follow {skills}/yesh-router/SKILL.md."
 TIERS = {  # route: stop once selection has happened; task: run to completion
     "route": {"max_turns": 8, "timeout_s": 300},
     "task": {"max_turns": 60, "timeout_s": 1500},
@@ -38,7 +40,7 @@ class Case:
     prompt: str
     file: str
     fixture: str = "orders"
-    activation: str = "plain"  # plain | router
+    activation: str = "plain"
     tier: str = "route"
     tags: list[str] = field(default_factory=list)
     expect: dict = field(default_factory=dict)
@@ -105,6 +107,27 @@ def stage(case: Case, skills_src: Path, ws: Path) -> Path:
     return skills_root
 
 
+def prepare_mode(activation: str, root: Path) -> str:
+    """Prepare only the disposable copy. Keep user prompts identical across modes."""
+    if activation in ("minimal", "native"):
+        entries = root.glob("*/SKILL.md") if activation == "minimal" else [root / "yesh-router/SKILL.md"]
+        for entry in entries:
+            text = entry.read_text()
+            front, body = text.split("\n---\n", 1)
+            front = re.sub(r"\ndisable-model-invocation:.*", "", front)
+            entry.write_text(front + "\ndisable-model-invocation: true\n---\n" + body)
+        return MINIMAL_MODE.format(skills=".claude/skills") if activation == "minimal" else ""
+    if activation == "preload":
+        builder = runpy.run_path(str(REPO / "scripts/build-mode.py"))
+        router = root / "yesh-router"
+        body = builder["strip_frontmatter"]((router / "SKILL.md").read_text())
+        mode, missing = builder["rewrite_links"](body, str(router))
+        if missing:
+            raise ValueError(f"missing router targets: {missing}")
+        return mode
+    return ""
+
+
 def command(harness: str, prompt: str, model: str, effort: str, max_turns: int,
             skills_root: Path) -> list[str]:
     if harness == "claude":
@@ -162,7 +185,7 @@ def evaluate(case: Case, harness: str, activation: str, stream: str, known: set[
         "skill_files_read": sorted(tr.files_read()),
         "edits": sorted(tr.edits()),
         "ws_edits": ws_edits,
-        "discovered_skills": len(tr.discovered_skills),
+        "discovered_skills": len(tr.discovered_skills) if harness == "claude" else None,
         "metrics": tr.metrics,
         "final_text": tr.final_text[-2000:],
     }
@@ -195,8 +218,11 @@ def run_case(case: Case, run_dir: Path, opts: dict) -> dict:
     # Outside this repo, so no parent AGENTS.md/CLAUDE.md or repo files leak in.
     ws = Path(tempfile.mkdtemp(prefix=f"skilleval-{case.id.replace('#', '-')}-")) / "repo"
     skills_root = stage(case, opts["skills"], ws)
+    mode = prepare_mode(activation, skills_root)
     prompt = (ROUTER_PREFIX if activation == "router" else "") + case.prompt
     cmd = command(opts["harness"], prompt, opts["model"], opts["effort"], tier["max_turns"], skills_root)
+    if mode:
+        cmd += ["--append-system-prompt", mode]
     started = time.time()
     try:
         proc = subprocess.run(cmd, cwd=ws, capture_output=True, text=True, timeout=tier["timeout_s"],

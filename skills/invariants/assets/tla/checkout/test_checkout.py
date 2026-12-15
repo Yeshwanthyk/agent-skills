@@ -31,6 +31,8 @@ class Checkout(unittest.TestCase):
             p = subprocess.run(args, cwd=root, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             print(p.stdout, flush=True)
             self.assertEqual(p.returncode, int(bool(broken)), p.stdout)
+            if 'ReloadCompletes' in broken:
+                self.assertIn('final state repeats forever', p.stdout)
             for rule in (*RULES, 'deadlock', *witnesses):
                 outcome = r'broken, [1-9]\d* steps' if rule in broken else 'holds'
                 self.assertRegex(p.stdout, rf'(?m)^  {rule}: {outcome}$')

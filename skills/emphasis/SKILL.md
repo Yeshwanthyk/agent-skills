@@ -1,6 +1,6 @@
 ---
 name: emphasis
-description: "Draw a status board in big type: each result, failure, ask and unchecked claim as a colored pill beside the action it calls for, with a score line and the user's open calls pinned on top. Use for emphasis, a status board, a scoreboard, an end-of-task or handoff report, or a long reply the user must scan."
+description: "Draw a scannable status board or handoff report with decisions and actions pinned first."
 ---
 
 # Emphasis

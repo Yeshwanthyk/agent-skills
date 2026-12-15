@@ -281,7 +281,7 @@
       ['Triggers', 'The router\'s catalog section. One line per situation → method; the router picks from these lines.'],
       ['Skill', 'A folder with a <code>SKILL.md</code>. It works on its own too, by name or slash command.'],
       ['Playbook', 'A procedure inside the router folder. It has no description of its own, so only the router\'s triggers reach it.'],
-      ['Principle', 'A short rule note. The router table and each skill\'s Principles section say when to read it.'],
+      ['Principle', 'A short rule note. Skills link to relevant notes. The principle index covers other decisions.'],
       ['External skill', 'Installed by gitgud from another repo. Listed here because it shares the same skill list.'],
       ['Explicit request', 'A trigger marked "ask" (on request). The router uses it only when you ask for that activity.'],
       ['Always loaded', 'Every listed skill\'s frontmatter description is in context every turn, used or not. The rest loads on demand.'],
@@ -298,10 +298,10 @@
     const inCatalog = new Set(DATA.catalog.map((c) => c.id));
     const outside = docs.filter((d) => ['skill', 'external'].includes(d.kind) && !inCatalog.has(d.id));
     const cols = [
-      ['loads first', [['', ['config/AGENTS.md', 'skills/yesh-router/SKILL.md', 'skills/yesh-router/SKILL.md#triggers', 'skills/yesh-router/SKILL.md#apply-principles'].filter((id) => D[id]).map((id) => D[id])], ['shared contracts', byKind('contract')]]],
+      ['loads first', [['', ['config/AGENTS.md', 'skills/yesh-router/SKILL.md', 'skills/yesh-router/SKILL.md#triggers'].filter((id) => D[id]).map((id) => D[id])], ['on demand', byKind('contract')]]],
       ['the triggers route to', groups.map((g) => [g.toLowerCase(), DATA.catalog.filter((c) => c.group === g && MAP_KINDS.includes(D[c.id].kind)).map((c) => D[c.id])])],
       ['outside the catalog', [['this repo', outside.filter((d) => d.source === 'repo')], ['installed from elsewhere', outside.filter((d) => d.source !== 'repo')]].filter(([, l]) => l.length)],
-      ['principles (router table order)', [['', DATA.triggers.map((t) => D[t.id])]]],
+      ['principles (index order)', [['', DATA.triggers.map((t) => D[t.id])]]],
     ];
     $('map').insertAdjacentHTML('beforeend', cols.map(([title, gs]) => `<div class="col"><h3>${title}</h3>${gs.map(([g, list]) => `${g ? `<h4>${esc(g)}</h4>` : ''}<div class="list">${list.map(nodeHtml).join('')}</div>`).join('')}</div>`).join(''));
     const nodeEl = (id) => $('map').querySelector(`.n[data-id="${CSS.escape(id)}"]`);
@@ -311,7 +311,7 @@
     const line = (cls) => `<svg width="46" height="10"><path class="wire ${cls}" d="M2 5 H44"/></svg>`;
     $('key').innerHTML = `
       <div><h4>boxes</h4>
-        <div class="key-row">${sample('router', 'router')}<span>amber: router, triggers, principle table</span></div>
+        <div class="key-row">${sample('router', 'router')}<span>amber: router and triggers</span></div>
         <div class="key-row">${sample('skill', 'skill')}<span>a skill in this repo</span></div>
         <div class="key-row">${sample('playbook', 'playbook')}<span>dashed: a router playbook</span></div>
         <div class="key-row">${sample('principle', 'principle')}<span>round: a principle note</span></div>
@@ -355,7 +355,7 @@
       if (ui.focus) for (const e of viaHubs(ui.focus)) add(e.from, e.to, `via ${e.type}`);
     }
     // the router's Triggers and principle table are hubs: a box that links to one also reaches everything it lists
-    const HUBS = ['skills/yesh-router/SKILL.md#triggers', 'skills/yesh-router/SKILL.md#apply-principles'];
+    const HUBS = ['skills/yesh-router/SKILL.md#triggers', 'skills/yesh-router/references/principles.md'];
     const viaHubs = (id) => [...mapEdges.values()].filter((h) => HUBS.includes(h.from) && h.from !== id && mapEdges.has(`${id}|${h.from}`) && h.to !== id);
     function setFocus(id) {
       ui.focus = id;

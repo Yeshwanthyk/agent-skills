@@ -26,17 +26,17 @@ Keep the model at the smallest boundary that contains the invariant.
 
 ## Choose the tool
 
-For reachable states, transition orderings, and progress, use TLA+ with EveryState. For a native Spock spec or a requested typed port, follow [Spock](model-checkers.md#spock). The other tools below answer different questions about code or mathematical proofs. Read only the matching reference.
+Read the reference for the claim you need to check.
 
 | Property shape | Tool | First command | The counterexample | On the statechart |
 | --- | --- | --- | --- | --- |
 | Bad ordering in a user-facing flow, a race, a retry, recovery | **TLA+ / EveryState** ([model-checkers](model-checkers.md)) | `tla_chart.py run Spec.tla --require-rule Safe --viz chart.viz` | Shortest trace, one numbered step per action: actor, action, node hop, changed variables | A `!` path along the hops, ending at the `fails:` harm node; the runner writes it |
-| Progress: a request eventually completes, nothing waits forever | **TLA+ / EveryState** with fairness (`PROPERTY` in the cfg) | `tla_chart.py run Spec.tla --require-rule EventuallyDone` | A lasso: steps, then "back to state k" repeating | A `!` path ending at the node the user waits on, narrated as a loop |
-| A project uses a typed Spock model, or pairs a Spock port with TLA+ / EveryState | **Spock + EveryState** ([model-checkers](model-checkers.md#spock)) | `tla_chart.py pipeline Spec.tla --spock Spec.spock --spock-model buggy --spock-fix fixed --require-rule Safe --viz chart.viz --fix Fixed.cfg` (or `spock check Spec.spock --model NAME`) | Shortest failing behavior for the selected instance, automatically replayed in EveryState | Marked by `tla_chart.py pipeline` on `chart.checked.viz`, or by hand from a standalone Spock trace |
+| Progress: a request eventually completes, nothing waits forever | **TLA+ / EveryState** with fairness (`PROPERTY` in the cfg) | `tla_chart.py run Spec.tla --require-rule EventuallyDone` | A repeating cycle or a final state that persists forever | A `!` path ending at the node the user waits on, narrated as a loop |
+| Typed model or a requested port | [Spock](model-checkers.md#spock) | `spock check Spec.spock --model NAME --ignore-expect` | Failing execution for this instance | Mark by hand, or use the paired pipeline when both specs exist |
 | A Rust transition function keeps the invariant for every state and event | **Kani** ([code-verifiers](code-verifiers.md)) | `cargo kani --harness step_keeps_invariant` | `VERIFICATION:- FAILED`, the failed assertion, and with `--concrete-playback=print` the concrete state and event as a unit test | One `!` edge: from the state's node, on the event, to the harm node |
 | A pure function or algorithm holds for every input and length, or an executable spec is needed as an oracle | **Lean 4** ([lean](lean.md)) | `lake build` | No trace: a goal that does not close | Nothing to draw; a clean check leaves the stories plain, with no bound |
 
-Two tools have no row. **Bend** ([bend-lang.com](https://bend-lang.com/), 2.0.38, Oct 2026) checks hand-written proofs of `LAWS.bend` against code written in Bend. It has "no tactics or proof search", returns no trace, and its values are affine (no shared state), so it cannot model a race. Use it only when the code under change is Bend. **Kani on concurrent code** compiles threads and async "as if it was sequential code" ([Kani feature support](https://model-checking.github.io/kani/rust-feature-support.html)). Model the interleavings in TLA+, and use Kani on each atomic step.
+Use Kani on atomic steps. Model concurrent interleavings separately ([Kani feature support](https://model-checking.github.io/kani/rust-feature-support.html)).
 
 When no verifier runs on the code's language, say so, and test the real code with generated inputs (the Property branch) rather than a hand model of the function.
 
@@ -44,29 +44,17 @@ For a state machine, look for reachable counterexamples with a model checker fir
 
 ## Feed generated tests
 
-Report model verdicts, source findings, and application replay separately. To verify a fix, rerun the same properties, bounds, and event domains, then replay the original counterexample. If the check inputs must change, say why and mark the comparison as partial. This fixed-input comparison comes from [Stately’s state review workflow](https://github.com/statelyai/skills/blob/b9167d8/skills/stately/README.md).
+Report model verdicts, source findings and application replay separately. For a fix, [hold the comparison inputs constant](https://github.com/statelyai/skills/blob/b9167d8/skills/stately/README.md). Recheck the same properties, bounds and events, then replay the original failure. If any inputs change, label the comparison partial.
 
-A model verdict applies to the model. Generated tests compare the code with it on the inputs exercised. Wire each verified property to the invariants Property or Fuzz branch (steps 2-5), or record why none applies:
+Link each property to a generated check or say why none applies. For model-only work, describe the check. When implementation is in scope:
 
-1. **Invariant as oracle.** Each named invariant becomes the assertion in the step 2 record. A stateful property test checks it against the real entry point after each transition, with the operation alphabet taken from the model's transitions.
-2. **Counterexample as regression.** Translate each counterexample trace into concrete operations and replay it on the real code. A replay that fails is the irrefutable proof of the defect and becomes a regression case in the ordinary suite. A trace that does not replay is a modeling gap: fix the model before trusting its other results.
-3. **Model as differential oracle.** When the model is executable (a Lean model compiled with `lake build`), generate inputs or traces, run them through both model and code, and compare results at each step. For a state model, have the integration test log one JSON line per code transition. The matching [trace checker](model-checkers.md) reports whether the spec admits the observed run, where it first diverges, or which property an admitted run breaks. Replay the original failing observations against the fixed model and check where it rejects them.
-4. **Spec as type source.** For TLA+, `tla_chart.py types Spec.tla -o <area>.types.ts` writes the actions, variables and reachable values as TypeScript. Type the logging call from item 3 and every switch over a modeled state against it, with a `never` default, so a renamed action, an unmodeled value, or an unhandled state fails the compile. Regenerate it in the same change as the spec. See [model-checkers](model-checkers.md#check-the-code-against-the-model).
-5. **One harness, several engines.** A code-level verifier harness that takes symbolic input can often also run as a property test and a fuzz target. See [code-verifiers.md](code-verifiers.md).
-6. **Disagreement is classified.** When generated tests and the model disagree, decide whether the model, the code, or the harness is wrong before changing any of them.
+- **Property or fuzz test.** Generate the model's operations against the real entry point and assert the invariant after each transition. Reuse a [symbolic harness](code-verifiers.md) where possible.
+- **Regression.** Replay the counterexample on the application. Keep a reproduced defect as a test. If results differ, isolate the first divergence in the model, harness or code before changing any of them.
+- **Differential test.** Compare an executable model and the code after each operation. For state machines, [check the recorded observations](model-checkers.md#check-the-code-against-the-model) against the spec and locate where the fixed model rejects the bad trace.
 
 ## Report on the statechart
 
-When step 1 drew a statechart, report the results on that same chart, re-rendered, rather than in a separate list. The chart was drawn from intent and the model from the code, so the check compares them. Each story path ends one of four ways:
-
-- **Works**: it checked clean and stays plain.
-- **Bug found**: a counterexample adds its path with a `!` prefix, ending at a `!` node that names what the user wrongly sees. The path gets a `| | narration` tail with the counterexample in one sentence, so replay walks it.
-- **Fixed**: a story the fix made reachable takes a `+` on the path and its leaf, naming what the user sees now.
-- **Unreached**: a story the model could not reach marks its leaf `?` and ends `=|`, so the chart does not show it getting through. That is a modeling gap, or the outcome the bug prevents.
-
-Beyond the stories, the comparison reports where chart and model disagree. A step the model takes that the chart has no arrow for is something the code allows that the reader never agreed to. An arrow the model never takes is a story the code cannot produce, or code the model leaves out. Each is a finding, and goes in the hand-off with the story marks.
-
-For TLA+, [`tla_chart.py`](../scripts/tla_chart.py) writes all four marks and the disagreements from the chart and the spec's full state graph; [model-checkers](model-checkers.md#statechart-conventions) gives the conventions it reads. [`assets/tla/giftcard`](../assets/tla/giftcard) is a worked example. With another tool, write the marks by hand from its trace. The reader sees which flows work, which broke, and which the fix changed, without reading the spec.
+Mark each story and counterexample on the original chart using the [statechart conventions](model-checkers.md#statechart-conventions). For TLA+, use the [gift-card example](../assets/tla/giftcard) to generate the marked chart. For other tools, annotate it from the trace. Render the result and report each disagreement with the model, including missing edges.
 
 ## Structured Machine Spec
 

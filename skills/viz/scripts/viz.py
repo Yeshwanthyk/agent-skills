@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Build and feed viz pages. Grammar: ../references/grammar.md.
 
+  viz.py example VIEW                         print one .viz section for the selected view
   viz.py html IN.viz [-o OUT.html] [--open]   check, then build a standalone page with viz.js inlined
                                               (default OUT: /tmp/viz/<name>.html)
   viz.py png IN.viz -o OUT.png [--width N]   static image of one view for a PR or doc: paper theme, no title, tabs,
                                               controls, legend, inspector or story list; prints the PNG path
   viz.py shot PAGE.html -o OUT.png [--select CSS] [--width N]
                                               same screenshot for any static page (default element: .sheet)
-  viz.py t3 IN.viz [--inline]                 the html_render page: CDN script, or the renderer inlined
+  viz.py t3 IN.viz [--inline]                 compact CDN page for html_render. Redirect --inline to a file
   viz.py inline PAGE.html                     fill <script data-viz></script> in an existing page with viz.js (rerun to update)
   viz.py check IN.viz                         parse with node and print errors (exit 1 on any)
   viz.py check --refs [--root DIR] IN.viz     also check citations and backtick fragments (warnings exit 0)
@@ -33,6 +34,27 @@ def page(viz_text, script_tag, standalone):
     body = viz_text.replace("</script", "<\\/script")
     return (f"<!doctype html><html><head><meta charset=utf-8><meta name=viewport content=\"width=device-width\">"
             f"<style>{bg}</style></head><body>{script_tag}\n<script type=\"text/viz\">\n{body}\n</script></body></html>\n")
+
+
+def cmd_example(args):
+    """Select a single section from the same examples used by the grammar."""
+    if len(args) != 1:
+        sys.exit("usage: viz.py example VIEW")
+    root = os.path.join(HERE, "..", "assets", "examples")
+    for name in ("charts", "shapes", "order-flow", "submit-diff"):
+        with open(os.path.join(root, name + ".viz")) as f:
+            sections = re.split(r"(?m)(?=^== )", f.read())[1:]
+        for section in sections:
+            view = section.split()[1]
+            if view == "graph":
+                explicit = re.search(r"(?m)^view: (\w+)", section)
+                view = "ranked" if "\nranks:" in section else "flow"
+                if explicit:
+                    view = explicit[1]
+            if view == args[0]:
+                print(section.rstrip())
+                return
+    sys.exit(f"no example for {args[0]}")
 
 
 def cmd_html(args):
@@ -321,7 +343,9 @@ def main():
     if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
         sys.exit(__doc__)
     cmd, args = sys.argv[1], sys.argv[2:]
-    if cmd == "html":
+    if cmd == "example":
+        cmd_example(args)
+    elif cmd == "html":
         cmd_html(args)
     elif cmd == "inline":
         cmd_inline(args)

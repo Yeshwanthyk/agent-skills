@@ -31,10 +31,16 @@ prompt = "docs.md reads padded and AI-ish. Clean up the prose without losing any
 expect = { methods = ["unslop"] }
 
 [[case]]
+id = "direct-reframe"
+activation = "router"
+prompt = "Reframe this for me. Sometimes the carrier sends the same event twice, but I want one delivery. What do engineers call that? Rewrite my description."
+expect = { methods = ["reframe"], not_methods = ["sharpen"], no_edits = true }
+
+[[case]]
 id = "direct-sharpen"
 activation = "router"
 prompt = "Sharpen this before you start: make the price calculation in pricing.py faster."
-expect = { methods = ["sharpen"] }
+expect = { methods = ["sharpen"], not_methods = ["reframe"] }
 
 [[case]]
 id = "correct-findings-only"
