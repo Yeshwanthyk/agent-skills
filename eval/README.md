@@ -46,7 +46,7 @@ Useful `run` flags:
 | --- | --- |
 | `--harness claude\|pi` | The default is `claude` with `claude-opus-5-5`. For pi, the default is pi's own default model. |
 | `--model`, `--effort` | Passed through to the harness: `--effort` for Claude, `--thinking` for pi. |
-| `--activation plain\|router` | Overrides every case's activation. Use it to A/B test the router. |
+| `--activation plain\|router\|preload\|minimal\|native` | Use the original catalog, explicitly request the router, preload its full text, supply one pointer with manual-only skills, or hide just the router from discovery. |
 | `--skills PATH` | Tests another skills directory, for example an installed copy, to check drift. |
 | `--repeat N` | Runs N trials per case. Single trials are noisy, so use this before trusting a flip. |
 | `-j N` | Number of parallel cases. |
@@ -56,6 +56,12 @@ Results go to `eval/results/<run>/`, which is gitignored:
 
 - `meta.json` holds the harness, model, skills content hash, git revision, and dirty flag.
 - Each case gets `transcript.jsonl` and `result.json`.
+
+## Does the smaller mode work?
+
+Compare `--file continuity` with `preload`, `minimal` and `native` on the same harness, model, effort and inputs. Only `router` changes the user's prompt. The other modes test system instructions without user settings or hooks. Frontmatter changes stay in the disposable workspace. Use `--keep-ws` to inspect the Viz artifact.
+
+Report routing and outcomes separately. Check the principle text came back, then inspect the action it should change. For example, a stale handoff must lose to a reproduced failing test. Inspect close calls blind. Compare input, cache reads, cache writes and output in `result.json` across the whole task. Missing usage is unknown. Re-run regressions before removing any route.
 
 ## Isolation
 
@@ -104,9 +110,10 @@ A method is a skill or a router playbook. The expectations below apply to both.
 | `edits_any = [...]` | Some changed path contains one of the listed substrings. |
 | `reads = [...]` | Some skill file read contains each listed substring, for example `yesh-router/references/principles/prove-it-works.md`. |
 | `answer = [...]` | Each regex matches the final answer. Case-insensitive. |
+| `commands = [...]` | Each regex matches the first 300 characters of a shell command. |
+| `observed = [...]` | Each regex matches tool output, including failure evidence. An agent's own claim cannot satisfy this check. |
 | `max_skill_files = N` | At most N skill files were read. This is a cost and overhead check. |
 | `no_text_diagram = true` | No assistant message drew box or arrow art in a fenced non-code block. A diagram belongs in viz; T3 Code and GitHub render text art as plain text. File trees don't count. |
-| `header = false` | Turns off the header check. It runs on every router case that finished (not cut off by the turn or time cap): some reply has a `Method:` line, and the final reply's `Used:` line names only skills, playbooks and principles the run opened; `(unread)` items are exempt. |
 
 To add a check, write one function in `skilleval/grade.py` and register it in
 `CHECKS`. To add a fixture, add `fixtures/<name>/setup.sh` that builds a repo in

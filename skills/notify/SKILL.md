@@ -1,6 +1,6 @@
 ---
 name: notify
-description: "Alert the user on their Mac with a chime and an on-screen dialog. Use when they ask to be notified, pinged, or told when something finishes: a CI check, a deploy, a merge becoming possible, a background command."
+description: "Send a Mac alert when the user asks for a ping on completion of a check, deploy or background task."
 ---
 
 # Notify

@@ -17,7 +17,7 @@ Read recent commits, reverts, fix-ups, review comments, the repo's agent instruc
 ## Fix each class at the highest level that works
 
 1. **Architecture.** Give each piece of state one owner and each task one supported way. Hide internals so the wrong import fails. Replace hand-synced lists with one source of truth. Delete old ways and dead code an agent would copy. Use [`architect`](../architect/SKILL.md) when the target shape is unsettled.
-2. **Types.** Make the bad state unrepresentable. If bad code still compiles, add a lint or CI check whose error names the file, type, or function to use instead. If the pattern is already common, fail only when a change adds more.
+2. **Types and checks.** Make the bad state unrepresentable. If it still compiles, use the repo's lint or CI checks. For cross-file rules in a [Semguard](https://semguard.leostera.dev/) project, test an allowed edit, a violation and any exception. Report the offending line and the fix. Gate only new violations when old ones are common.
 3. **Tests.** Test the behavior. Fix or delete any test that would still pass if every function it calls returned nothing.
 4. **Docs or agent rules last**, only for judgment calls. Nothing fails when an agent skips them.
 

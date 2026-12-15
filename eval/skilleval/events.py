@@ -34,6 +34,7 @@ class Transcript:
     discovered_skills: list[str] = field(default_factory=list)
     metrics: dict = field(default_factory=dict)
     error: str = ""
+    outputs: list[str] = field(default_factory=list)
 
     def skills_used(self) -> set[str]:
         return {e.name for e in self.events if e.kind == "skill"}
@@ -121,6 +122,19 @@ def _tool_events(tool: str, inp: dict, known: set[str]) -> list[Event]:
     return [Event("tool", tool, detail=json.dumps(inp)[:200])]
 
 
+def _output(tr: Transcript, content) -> None:
+    if isinstance(content, str):
+        tr.outputs.append(content)
+    elif isinstance(content, list):
+        tr.outputs.extend(b["text"] for b in content if isinstance(b, dict) and b.get("type") == "text")
+
+
+def _usage(tr: Transcript, usage: dict, fields: tuple[str, ...]) -> None:
+    for key, field_name in zip(("input_tokens", "cache_read_tokens", "cache_write_tokens", "output_tokens"), fields):
+        if isinstance(usage.get(field_name), int):
+            tr.metrics[key] = tr.metrics.get(key, 0) + usage[field_name]
+
+
 def parse_claude(stream: str, known: set[str]) -> Transcript:
     """Claude Code `-p --output-format stream-json --verbose`."""
     tr = Transcript()
@@ -140,7 +154,13 @@ def parse_claude(stream: str, known: set[str]) -> Transcript:
                 elif item.get("type") == "text" and not msg.get("parent_tool_use_id"):
                     tr.final_text = item.get("text", "")
                     tr.texts.append(tr.final_text)
+        elif kind == "user" and not msg.get("parent_tool_use_id"):
+            for item in msg.get("message", {}).get("content") or []:
+                if isinstance(item, dict) and item.get("type") == "tool_result":
+                    _output(tr, item.get("content"))
         elif kind == "result":
+            _usage(tr, msg.get("usage") or {}, ("input_tokens", "cache_read_input_tokens",
+                                                "cache_creation_input_tokens", "output_tokens"))
             tr.final_text = msg.get("result") or tr.final_text
             tr.metrics.update(
                 cost_usd=msg.get("total_cost_usd"),
@@ -155,7 +175,7 @@ def parse_claude(stream: str, known: set[str]) -> Transcript:
 
 def parse_pi(stream: str, known: set[str]) -> Transcript:
     """pi `-p --mode json`: one JSON event per line."""
-    tr = Transcript(discovered_skills=sorted(known))
+    tr = Transcript()  # Pi doesn't report which staged skills were visible.
     seen: set[str] = set()
     for line in stream.splitlines():
         try:
@@ -169,6 +189,8 @@ def parse_pi(stream: str, known: set[str]) -> Transcript:
             if call_id not in seen:
                 seen.add(call_id)
                 tr.events += _tool_events(msg.get("toolName", ""), msg.get("args") or {}, known)
+        elif msg.get("type") == "tool_execution_end":
+            _output(tr, (msg.get("result") or {}).get("content"))
         elif msg.get("type") == "message_end":
             m = msg.get("message") or {}
             if m.get("role") != "assistant":
@@ -184,6 +206,7 @@ def parse_pi(stream: str, known: set[str]) -> Transcript:
                 tr.final_text = "\n".join(texts)
                 tr.texts.append(tr.final_text)
             usage = m.get("usage") or {}
+            _usage(tr, usage, ("input", "cacheRead", "cacheWrite", "output"))
             cost = (usage.get("cost") or {}).get("total")
             if cost:
                 tr.metrics["cost_usd"] = round((tr.metrics.get("cost_usd") or 0) + cost, 4)

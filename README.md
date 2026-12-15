@@ -14,7 +14,7 @@ Powerball mode sends `yesh-router` to the agent on every turn, so each task star
    python3 scripts/build-mode.py   # writes ~/.claude/output-styles/powerball.md
    ```
 
-   It also installs the per-turn reminder: a `UserPromptSubmit` hook in `~/.claude/settings.json` that runs [`turn-reminder.py`](skills/yesh-router/scripts/turn-reminder.py) and adds one line asking the agent to re-match each new ask. The router text loses weight deep into long threads; this line sits next to the newest message. Pass `--no-hook` to skip it. T3 Code runs the same `claude` binary, so it gets the hook too.
+   It also installs the per-turn reminder: a `UserPromptSubmit` hook in `~/.claude/settings.json` that runs [`turn-reminder.py`](skills/yesh-router/scripts/turn-reminder.py) and adds one line asking the agent to re-match each new ask. Pass `--no-hook` to skip it. T3 Code runs the same `claude` binary, so it gets the hook too.
 
    When your login shell is not bash, it also sets `CLAUDE_CODE_SHELL` to a bash 4+ (`brew install bash` on macOS). Agents write bash; under an interactive zsh their commands fail on unmatched globs (a `?` in a URL), `echo ====`, unsplit `$VAR`, and `.zshrc` aliases like `ls=eza`. That was about 5% of Bash calls before the change. An existing `CLAUDE_CODE_SHELL` is left alone, and `--no-shell` skips this. It also warns when `timeout` is missing (`brew install coreutils`).
 
@@ -40,15 +40,21 @@ pi install git:github.com/Yeshwanthyk/pi-powerball
 
 It reads the router from `~/.pi/agent/skills/yesh-router/SKILL.md` and is on in every new session. Toggle it with `/powerball on` or `/powerball off`. To confirm it found the router, run `pi -p "/powerball status"`.
 
+### Raiden
+
+Sync `Yeshwanthyk/agent-skills` from `main`, folder `skills/`. In owner instructions use
+`For nontrivial work call skill("yesh-router") first. Load each linked sibling by name before reading its files.`
+Raiden lists descriptions and copies each requested folder separately. Loading the router brings its playbooks and principles. Loading `viz` brings the renderer.
+
 ### Per-turn reminder by host
 
 | Host | Reminder |
 | --- | --- |
 | Claude Code, T3 Code | On, installed by `build-mode.py` |
-| pi | Not set up. Port it into pi-powerball (run `turn-reminder.py` on each user message) only if the session audit shows the header fading in long pi threads too |
+| pi | The extension supplies the router |
 | Codex | Not set up; check for a per-prompt hook first |
 
-Whether it helps is measured with `python3 scripts/audit-sessions.py --days N`, which splits header and read rates by turns with and without the reminder.
+Use `python3 scripts/audit-sessions.py --days N` to inspect recorded skill reads. Header counts describe older sessions.
 
 ## Skills
 
@@ -70,7 +76,8 @@ Whether it helps is measured with `python3 scripts/audit-sessions.py --days N`, 
 | [`plan`](./skills/plan) | Turn a settled approach into ordered chunks with risks and proof. |
 | [`recap`](./skills/recap) | Catch up on a chat: what's done, what's left, and what needs your call. |
 | [`reflect`](./skills/reflect) | Pull reusable lessons out of a session. |
-| [`research`](./skills/research) | Send a question to a background agent that saves a cited note in the repo. |
+| [`reframe`](./skills/reframe) | Name what you're building with verified examples from related fields and rewrite the request. |
+| [`research`](./skills/research) | Check external claims against primary sources and document the findings. |
 | [`rex`](./skills/rex) | Drive Rex sessions, tabs, and panes. A stub that loads the guide from the installed `rex` CLI. |
 | [`sharpen`](./skills/sharpen) | Tighten a task before starting it, then do it. |
 | [`show-me`](./skills/show-me) | Explain a topic with diagrams and focused HTML. Also writes visual PR descriptions. |
@@ -103,7 +110,7 @@ None of these are required. A few skills call them when they are installed.
 1. Edit the skill, then run `python3 scripts/check-skill-routing.py` to check links and router coverage.
 2. Run `node tools/skill-map/build.mjs` to rebuild the skill map.
 3. When you retire a skill, playbook, or principle, add it to `scripts/retired-names.json`.
-4. Push, then run `gitgud update --global` and `gitgud apply --global`. A repo edit does not reach installed copies until you do.
+4. After publishing, run `gitgud update --global`. For a new skill, check `gitgud status --global` and enable it if needed (e.g. `gitgud enable reframe --global`). Run `gitgud apply --global` and verify with `gitgud sync --global --dry-run`. Sync alone links the existing registry. Raiden syncs independently.
 5. If you changed `skills/meat-review/assets/page.js`, push it, run `python3 skills/meat-review/scripts/meat_review.py pin <commit>`, then commit and push the pin. `pin` checks that jsdelivr serves the file, which needs the repo to be public. Until the pin matches, `--t3` pages inline page.js, which costs about 60 KB more.
 6. To change the offline diff renderer that `--html` inlines (its version or languages), edit `skills/meat-review/scripts/build_pierre.mjs` and run it with `node`; it rewrites `skills/meat-review/assets/pierre/`.
 7. If you changed `yesh-router`, run `python3 scripts/build-mode.py` and restart Claude Code. pi picks up the change on its own.
@@ -112,4 +119,4 @@ None of these are required. A few skills call them when they are installed.
 
 ## Credits
 
-`research` and `writing-for-agents` are adapted from [mattpocock/skills](https://github.com/mattpocock/skills) (MIT). The `show-me` PR sections draw on its `pr` skill and on Dex Horthy's [humanlayer/skills](https://github.com/humanlayer/skills). The router and its playbooks draw on the [Cursor pstack plugin](https://github.com/cursor/plugins/tree/main/pstack) (MIT), `formal-verification-skill` on its `create-formal-verification-skill` (0.15.27) and `maintain-formal-verification-skill` (0.15.36), and `tla_chart.py`'s rule loop and state-graph check on its `statechart` (0.15.36). The staged-delivery rules in [sequence-verifiable-units](skills/yesh-router/references/principles/sequence-verifiable-units.md) draw on [Vuk97/forward-implementation-first](https://github.com/Vuk97/forward-implementation-first). `extract-taste` is from [ibelick/skills](https://github.com/ibelick/skills/tree/main/skills/extract-taste).
+`research` and `writing-for-agents` are adapted from [mattpocock/skills](https://github.com/mattpocock/skills) (MIT). The `show-me` PR sections draw on its `pr` skill and on Dex Horthy's [humanlayer/skills](https://github.com/humanlayer/skills). The router, its playbooks and `reframe` draw on the [Cursor pstack plugin](https://github.com/cursor/plugins/tree/main/pstack) (MIT), `formal-verification-skill` on its `create-formal-verification-skill` (0.15.27) and `maintain-formal-verification-skill` (0.15.36), and `tla_chart.py`'s rule loop and state-graph check on its `statechart` (0.15.36). The staged-delivery rules in [sequence-verifiable-units](skills/yesh-router/references/principles/sequence-verifiable-units.md) draw on [Vuk97/forward-implementation-first](https://github.com/Vuk97/forward-implementation-first). `extract-taste` is from [ibelick/skills](https://github.com/ibelick/skills/tree/main/skills/extract-taste).

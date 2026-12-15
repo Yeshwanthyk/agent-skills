@@ -86,10 +86,10 @@ for (const d of docs.values()) {
   d.source = d.source === 'external' ? (sourceOf[d.owner]?.id || 'gitgud') : 'repo';
 }
 
-// ── the router's Triggers and Apply principles sections become their own hub boxes, so the router box
+// ── the router's Triggers section becomes its own hub box, so the router box
 // shows only its own links. The router panel still renders its whole file.
 const ROUTER = 'skills/yesh-router/SKILL.md';
-const HUBS = { Triggers: { id: `${ROUTER}#triggers`, kind: 'catalog', name: 'triggers' }, 'Apply principles': { id: `${ROUTER}#apply-principles`, kind: 'triggers', name: 'principle table' } };
+const HUBS = { Triggers: { id: `${ROUTER}#triggers`, kind: 'catalog', name: 'triggers' } };
 {
   const r = docs.get(ROUTER);
   r.linkBody = r.body;
@@ -133,7 +133,7 @@ for (const d of docs.values()) {
 
 for (const h of Object.values(HUBS)) if (docs.has(h.id)) edges.push({ from: ROUTER, to: h.id, type: 'link', text: h.name });
 
-// ── catalog rows (the router's Triggers bullets) and principle rows (its Apply principles table)
+// ── catalog rows (the router's Triggers bullets) and principle rows (on-demand index)
 const catalog = [], triggers = [];
 {
   const d = docs.get(HUBS.Triggers.id);
@@ -150,9 +150,9 @@ const catalog = [], triggers = [];
       if (r?.id && !catalog.some((c) => c.id === r.id)) catalog.push({ group, use, explicit: ask, id: r.id });
     }
   }
-  const t = docs.get(HUBS['Apply principles'].id) || { body: '' };
+  const t = docs.get('skills/yesh-router/references/principles.md') || { body: '' };
   const section = t.body;
-  if (!section) lint.push({ doc: ROUTER, msg: 'no "## Apply principles" table' });
+  if (!section) lint.push({ doc: ROUTER, msg: 'missing principle index' });
   for (const line of section.split('\n')) {
     const row = line.match(/^\|\s*(.+?)\s*\|\s*\[([^\]]+)\]\(([^)]+)\)\s*\|$/);
     if (row) { const r = resolveLink(t, row[3]); if (r?.id) triggers.push({ when: row[1], id: r.id }); }

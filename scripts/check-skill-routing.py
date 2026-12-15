@@ -23,7 +23,7 @@ RETIRED_ROUTER_REL = Path("skills/yesh-mode")
 SHARED_REL = Path("skills/yesh-router/references")
 PRINCIPLES_REL = SHARED_REL / "principles"
 RETIRED_PATH_POLICY = "retired-router-paths-forbidden"
-# The router is sent every turn; a principle row is a short pointer, its note holds the full condition.
+# Keep the index scannable. The note holds the full condition.
 PRINCIPLE_ROW_WORDS = 12
 
 REQUIRED_ROUTER_DOCS = (
@@ -505,8 +505,8 @@ def _check_method_catalog(root: Path, errors: list[str]) -> None:
 
 
 # Hosts send the router every turn and depend on these Run moments; dropping one silently changes behavior.
-RUN_REQUIRED_TEXT = ("the reply with `Method:", "invokes directly", "`Used:", "Plan line is the tracker", "skip: <reason>", "end the turn")
-RUN_REQUIRED_LINKS = ("references/delegation.md", "references/routing.md", "references/session-records.md")
+RUN_REQUIRED_TEXT = ("direct invocation wins", "Verify on the real surface", "Wait for approval")
+RUN_REQUIRED_LINKS = ("references/principles.md", "references/delegation.md", "references/routing.md", "references/session-records.md")
 
 
 def _check_router_run(root: Path, errors: list[str]) -> None:
@@ -530,26 +530,25 @@ def _check_router_run(root: Path, errors: list[str]) -> None:
 
 
 def _check_principle_triggers(root: Path, errors: list[str]) -> None:
-    # The router's principle table lists every principle once. The router is sent every turn, so
-    # each row is a short when-phrase (the note's Read when line stays the full condition) plus a
-    # link named after the note; some skill or playbook must point at it so standalone runs reach it.
-    router = root / ROUTER_REL / "SKILL.md"
-    if not router.is_file():
+    # Each principle needs one index entry and a direct caller outside the index.
+    index = root / SHARED_REL / "principles.md"
+    if not index.is_file():
+        errors.append(f"Missing principle index: {_display(index, root)}")
         return
-
     expected = [path.resolve() for path in _actual_principle_paths(root)]
-    targets = _section_targets(router, "Apply principles")
+    targets = _targets(index)
     rows = {}
-    for line in router.read_text(encoding="utf-8").splitlines():
+    for line in index.read_text(encoding="utf-8").splitlines():
         row = re.match(r"^\|\s*(.*?)\s*\|\s*\[([^\]]+)\]\(([^)]+)\)\s*\|$", line)
         if row:
-            rows[(router.parent / row.group(3)).resolve()] = (row.group(1), row.group(2))
+            rows[(index.parent / row.group(3)).resolve()] = (row.group(1), row.group(2))
     for target in expected:
         note = target.read_text(encoding="utf-8")
         when = re.search(r"^\*\*Read when:\*\*\s*(.+)$", note, re.M)
         if not when:
             errors.append(f"Shared principle has no **Read when:** line: {_display(target, root)}")
         if target not in rows:
+            errors.append(f"Missing principle row: {_display(target, root)}")
             continue
         phrase, label = rows[target]
         if not phrase.strip():

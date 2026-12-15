@@ -1,51 +1,30 @@
 # Model Checkers
 
-Search every interleaving of a small model for a state that breaks an invariant. A violation comes back as a trace; translate it into code steps per [formal-modeling](formal-modeling.md#feed-generated-tests).
+Use the project's spec language. For a new interleaving model, start with TLA+. For a typed model or port, use [Spock](#spock). Turn counterexamples into [code replays](formal-modeling.md#feed-generated-tests).
+
+[The runner](../scripts/tla_chart.py) owns both pins. Read them with `tla_chart.py --version`. It builds EveryState with Git and Cargo and verifies Spock's release archive by SHA-256. To reuse matching binaries, set `EVERYSTATE` or `SPOCK` to their paths. Exit 3 reports the missing prerequisite and its fix.
 
 ## TLA+ with EveryState
 
-Use TLA+ for the model and [EveryState](https://github.com/mattzcarey/everystate) to explore its reachable states. It reads TLC-format configs and traces without Java. If the project uses a different modeling language, report the mismatch before porting it.
-
-Start from [`assets/tla/Skeleton.tla`](../assets/tla/Skeleton.tla) and its `.cfg`. Keep the constants small (2-3 actors, short queues).
+Start with [Skeleton.tla](../assets/tla/Skeleton.tla) and [its config](../assets/tla/Skeleton.cfg). Choose the smallest bounds that reproduce each scenario, including the known failure. Report bounds and constraints with the verdict. A smaller rerun answers a narrower question.
 
 ```sh
-python3 <invariants>/scripts/tla_chart.py run Spec.tla --require-rule Safe                       # check every rule in Spec.cfg
-python3 <invariants>/scripts/tla_chart.py run Spec.tla --require-rule Safe --viz chart.viz --fix Fixed.cfg   # and compare with the statechart
-python3 <invariants>/scripts/tla_chart.py pipeline Spec.tla --spock Spec.spock --spock-model buggy --spock-fix fixed --spock-prove any_tabs --require-rule Safe --viz chart.viz --fix Fixed.cfg
-python3 <invariants>/scripts/tla_chart.py bridge Spec.spock Spec.tla --model buggy --fix Fixed.cfg           # replay Spock's counterexample in EveryState
-python3 <invariants>/scripts/tla_chart.py types Spec.tla -o spec.types.ts     # types for the code's trace lines
-python3 <invariants>/scripts/tla_chart.py conform run.jsonl Spec.tla          # is this recorded run a behavior of the spec?
-python3 <invariants>/scripts/tla_chart.py engine --all                        # print pinned everystate and spock binaries
-python3 <invariants>/scripts/test_tla_chart.py                                # after editing the script
+python3 <invariants>/scripts/tla_chart.py run Spec.tla --require-rule Safe --viz chart.viz --fix Fixed.cfg
 ```
-
-The runner builds the pinned release once with `git` and `cargo`, then caches it. For a prebuilt binary, set `EVERYSTATE` to an executable reporting the same release. On exit 3 (`SETUP NEEDED`), show the suggested fix and ask before installing anything.
 
 **Coverage.** Pass `--require-rule NAME` for each independently inventoried invariant or progress property. Both configs need named rules. A fix must retain all baseline rules, including deadlock checking if enabled. The runner removes each violated safety rule and reruns, then checks each progress property separately. Report `holds`, `broken` with a trace, or `not checked` with the reason for every rule.
 
-```text
-current (GiftCard.cfg): 1 broken · 13 distinct states, depth 5 · everystate 0.4.1 (28fd7c5)
-  NoDoubleCredit: broken, 4 steps
-    1. t1 Press: form -> checking   (seen[t1] = "unused")
-    2. t2 Press: form -> checking   (seen[t2] = "unused")
-    3. t1 Answer: checking -> credited   (credits = 1; card = "used")
-    4. t2 Answer: checking -> credited   (credits = 2)
-  deadlock: holds
-```
-
-Report constants and constraints as bounds: EveryState keeps the reachable states in memory. If exploration times out, report the affected rules as unchecked; reducing the instance changes the claim.
-
-Not supported, and not needed by the conventions below: labels and subexpression selectors, Java module overrides, disk-backed state storage, and TLAPS proofs (parsed and skipped).
+Use `everystate test` to run a suite against expected outcomes. For a fix sharing the original module, pair the spec and config explicitly in the manifest. Directory discovery pairs `Spec.tla` with `Spec.cfg` and `Spec.*.cfg`, so it misses a name like `SpecFixed.cfg`. Check the reported cases against the inventory.
 
 ### Check the code against the model
 
-A pass verifies the model. `conform` checks that the running code behaves like it: log one JSON line per model step where the step takes effect in the code, using the model's action and variable names (`{"action": "Answer", "params": ["t1"], "state": {"credits": 1}}`; the first line is the initial state, variables left out are unconstrained). Exit 0 means the run is a behavior of the spec; 20 means it is not, and the report names the first line the spec cannot match, with the steps it allowed there; 12 means the spec allows the run and the run breaks an invariant, so the model admits the bug. Options after the spec go to `everystate conform` (`-hidden N` for unlogged steps, `-stutter` for sampled logs, `-json`); see `$(tla_chart.py engine) conform -help`. Decide which side is wrong against the code, as with a counterexample, and fix the logging before loosening the check.
+Log the initial state, then one JSON line where each action takes effect, e.g. `{"action":"Answer","params":["t1"],"state":{"credits":1}}`. Omitted fields are unconstrained. Run `tla_chart.py conform run.jsonl Spec.tla`. Exit 0 admits the observations, 12 admits them and breaks an invariant, and 20 identifies the first unmatched line. Check the instrumentation before allowing hidden steps or stuttering.
 
-`types` writes TypeScript for those log lines from the spec: a `Step` union with one member per action (arity from the spec, parameters typed as the cfg's model values), and a `State` interface whose fields are the literal values each variable takes in the reachable states. Type the code's logging call and its handling of each state against them, with a `never` default in every switch over a state. A renamed action, a value the spec never reaches, or a state the code does not handle then fails the compile. Commit the generated file and regenerate it in the same change as the spec. Value types are only as wide as the cfg's bounds: integers widen to `number`, but a model value or string that only appears at larger constants is missing until the bound grows. If production accepts values beyond that instance, derive the production type from its declared domain instead of treating the observed values as exhaustive.
+For TypeScript, regenerate `tla_chart.py types Spec.tla -o spec.types.ts` with the spec. Use `Step` at the logging boundary and exhaustively handle `State` variants. The inferred values reflect the explored bounds. Use the declared production domain for values beyond them.
 
 ### Statechart conventions
 
-These let the script compare the model with the chart drawn in [invariants](../SKILL.md) step 1.4:
+Use these conventions for the [intended flow](../SKILL.md#1-model).
 
 - **Chart variable.** One variable, `ui` by default (`--chart` to rename it), maps each actor to the id of the chart node it is on: `ui = [t \in Tabs |-> "form"]`. A single-actor flow can use a plain string. Every value it takes must be a node id on the chart.
 - **Named actions.** Write `Next` as a disjunction of named actions (`\E t \in Tabs : Press(t) \/ Answer(t)`), named after the chart's edges. Otherwise every step is named `Next`.
@@ -55,7 +34,7 @@ These let the script compare the model with the chart drawn in [invariants](../S
 - **Fix.** A second config with the fix switched on (a `Fix` constant), or `--fix` pointed at a fixed copy's config.
 - **Layout.** The chart may use viz's start dot (`[*] -> form`), `tone` categories, and `group` boxes for phases ([grammar](../../viz/references/grammar.md#views)). The script keeps those lines, and checks the start dot against the model's initial states.
 
-With `--viz`, the script asks for the full state graph (`-dump dot,actionlabels`) and for the states where each `state:` predicate holds, then compares the model with the chart. The chart is the intent and the model is the code, so every difference is a finding:
+With `--viz`, the script asks for the full state graph (`-dump dot,actionlabels`) and for the states where each `state:` predicate holds, then compares the model with the chart. Investigate each difference against the code and the intended flow.
 
 | Comparison | Report | Mark in `chart.checked.viz` |
 | --- | --- | --- |
@@ -68,22 +47,17 @@ With `--viz`, the script asks for the full state graph (`-dump dot,actionlabels`
 | The chart draws an arrow or a node the model never reaches | `the model never takes this arrow` / `never reaches this node` | the story through it is `?` |
 | The model puts `ui` on an id the chart lacks, or starts elsewhere than `[*]` | `not a node on the chart` / `starts on x` | — |
 
-An undrawn step means the code can do something the reader never agreed to: draw it, or find why the code allows it. An arrow the model never takes is a story the code cannot produce, or a part of the code the model leaves out. Both go in the hand-off. With `SYMMETRY` or `VIEW`, the checker stores one state for each class, and the graph shows that one. Above `--graph-limit` states (default 20,000), the script checks stories with one witness run each (`~(end predicate)` as an invariant), judges only the shortest witness against the drawn path, and skips the arrow comparison, and it says so. Render the output with [viz](../../viz/SKILL.md). The script exits 0 when every rule of the final model holds, 1 when one breaks, and 2 on an error or a rule not checked.
-
-Source: [EveryState v0.4.1](https://github.com/mattzcarey/everystate/tree/v0.4.1).
+Report missing edges in both directions. Check whether the gap belongs to the chart, the model or the code. `SYMMETRY` and `VIEW` retain one representative per class. Above `--graph-limit`, the runner compares only the shortest witness per story and skips edge coverage. Render the result with [viz](../../viz/SKILL.md). For `run`, exit 0 means the final rules hold, 1 reports a violation and 2 an error or unchecked rule.
 
 ## Spock
 
-Use [Spock](https://spock.leostera.dev/) when the project has a `.spock` spec or the user asks for a typed port. Spock 0.13.0 requires a native `.spock` file. Port the TLA+ state, guards, actions, bounds, and properties together, and compare the verdicts and a known counterexample before relying on the port. The [TLA+ translation table](https://github.com/leostera/spock/blob/v0.13.0/README.md#coming-from-tla) maps the constructs.
+Select one model per runner invocation. Use `spock check Spec.spock` for the whole suite. A green suite can include expected violations. For the actual verdict, use `--ignore-expect` and inspect `outcome` and `unchecked` in each JSON line.
 
-`tla_chart.py` caches the pinned `spock 0.13.0` release binary under `~/.cache/spock/v0.13.0` (verified by SHA-256, or override with `$SPOCK`) and ties Spock directly into EveryState:
+| Question | Command |
+| --- | --- |
+| Does the selected instance violate a rule? | `spock check Spec.spock --model NAME --ignore-expect --json` |
+| Is safety inductive? | `spock prove Spec.spock --model NAME --ignore-expect --json` with Z3. Require nonempty obligations, all proved, and no unchecked scope. Check failed induction steps for reachability. |
+| Does a recorded execution match? | `spock trace Spec.spock run.jsonl --model NAME` with `--require-actions` and `--require-fields` for the promised observations |
+| Does an implementation pass the spec's test blocks? | `spock test Spec.spock` |
 
-- `tla_chart.py pipeline Spec.tla --spock Spec.spock ...` runs the unified pipeline in one command: Spock finite checks (`--spock-model`, `--spock-fix`), optional unbounded inductive proof (`--spock-prove` with Z3), automatic Spock-to-EveryState counterexample bridge (`everystate conform` against baseline and `--fix`), EveryState TLA+ rule checks + statechart markup (`--viz`), and optional recorded trace verification (`--trace`, `--good-trace`) across both engines.
-- `tla_chart.py bridge Spec.spock Spec.tla --model buggy --fix Fixed.cfg` exports Spock's shortest counterexample, maps Spock actions (`State::snake_case` → `PascalCase`, overridable with `--action-map`) and observed state (`--fields`), and replays it in `everystate conform` against both TLA+ configs.
-- Standalone Spock commands: `spock check Spec.spock --model NAME`, `spock prove Spec.spock --model NAME` (inductive safety via Z3), `spock trace Spec.spock run.jsonl --model NAME` (with `--require-actions` and `--require-fields`), and `spock test Spec.spock`.
-
-The [two-tab gift-card example](../assets/tla/giftcard/README.md#unified-spock--everystate-pipeline) runs the full unified pipeline end to end.
-
-## Sizing
-
-Start with the smallest instance that can show each scenario in the packet, confirm the known-bad variant goes red, then grow the bound while the run stays short enough to repeat on every relevant change.
+For a port, match state, guards, actions, bounds and properties first. Use the [gift-card pipeline](../assets/tla/giftcard/README.md#unified-spock--everystate-pipeline) to compare verdicts, replay a known violation and check recorded traces. For replay alone, use `bridge`. Map differing action names with `--action-map` and select shared observations with `--fields`. Agreement on one trace leaves other paths open.
