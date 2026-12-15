@@ -81,6 +81,7 @@ Use `python3 scripts/audit-sessions.py --days N` to inspect recorded skill reads
 | [`rex`](./skills/rex) | Drive Rex sessions, tabs, and panes. A stub that loads the guide from the installed `rex` CLI. |
 | [`sharpen`](./skills/sharpen) | Tighten a task before starting it, then do it. |
 | [`show-me`](./skills/show-me) | Explain a topic with diagrams and focused HTML. Also writes visual PR descriptions. |
+| [`stopmotion`](./skills/stopmotion) | Freeze and restore a Linux guest, fork a repro, compare files or hand off an encrypted snapshot. |
 | [`structure-review`](./skills/structure-review) | Audit code structure and propose fixes backed by evidence. |
 | [`swarm`](./skills/swarm) | Run parallel agents for coverage, a solution race, or a best-of pick. |
 | [`untangle`](./skills/untangle) | Refactor an area so what changes together sits together, and special cases fold into the design. |
@@ -98,6 +99,7 @@ None of these are required. A few skills call them when they are installed.
 
 | Tool | Used by |
 | --- | --- |
+| Stopmotion CLI and Node.js 24.20+ | [`stopmotion`](./skills/stopmotion) |
 | [`gh`](https://cli.github.com/) | `show-me` PR workflow |
 | [`calldiff`](https://github.com/tanishqkancharla/calldiff) (Node 22+) | `show-me`, `viz`, `meat-review` |
 | [`git`](https://git-scm.com/) and [Rust/cargo](https://rustup.rs/), which build [everystate](https://github.com/mattzcarey/everystate) for [TLA+](https://lamport.azurewebsites.net/tla/tla.html) checks; no Java | `invariants`, `formal-verification-skill` |

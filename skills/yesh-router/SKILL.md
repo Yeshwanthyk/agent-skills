@@ -58,6 +58,7 @@ Use one main method plus any needed for distinct subtasks. Respect *On request* 
 - commit, push, PR, merge, deploy or cleanup → [ship](playbooks/ship.md)
 - decision trail or review later (alongside the task) → [decision trail](references/decision-trail.md)
 - Rex tabs, panes, terminal output or dbbie → [rex](../rex/SKILL.md)
+- Stopmotion / freeze or fork an Unkernel guest / resume or share a Stopmotion snapshot → [stopmotion](../stopmotion/SKILL.md)
 - alert me when work finishes → [notify](../notify/SKILL.md)
 - *On request:* pause or stop safely → [pause-safely](playbooks/pause-safely.md)
 - status, a bare `?`, worker progress or restate the issue → [recap](../recap/SKILL.md)
