@@ -28,6 +28,8 @@ A review ends with findings. A test design ends at step 2. Build and run harness
 
 ### 2. Claim and oracle
 
+Choose a runner from the matching reference only: [Go](references/go.md), [Python](references/python.md), [Rust](references/rust.md) or [TypeScript and Effect](references/typescript.md). Reuse the project's runner unless a required capability is missing.
+
 For each claim that gets generated evidence, record in the existing plan or test description:
 
 - **Invariant**: the one statement that must hold.
@@ -39,11 +41,11 @@ For each claim that gets generated evidence, record in the existing plan or test
 
 Generated sequential operations establish sequence behavior only. A race claim needs controlled interleavings or other concurrency evidence.
 
-**Done** when a wrong result can be told apart from a wrong generator, harness, or assumption. A test-design request ends here.
+**Done** when the oracle distinguishes a product failure from a generator or harness error. For design only, name the runner, generator and budget, then stop.
 
 ### 3. Build
 
-Read only the matching language reference: [Python](references/python.md), [Rust](references/rust.md), or [TypeScript and Effect](references/typescript.md). Check the installed versions, toolchain, and CLI help before using version-specific APIs. A toolchain failure is evidence about the environment, not the product. When choosing what to assert, read [test-behavior](../yesh-router/references/principles/test-behavior.md). When the contract covers parsing or rejecting input, read [boundary-discipline](../yesh-router/references/principles/boundary-discipline.md).
+Check installed versions, toolchain and CLI help. Report setup failures separately. For assertions read [test-behavior](../yesh-router/references/principles/test-behavior.md). For parsing or rejection read [boundary-discipline](../yesh-router/references/principles/boundary-discipline.md).
 
 **Property:**
 
