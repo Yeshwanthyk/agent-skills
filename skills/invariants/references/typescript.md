@@ -2,7 +2,9 @@
 
 ## Property: fast-check
 
-Use fast-check with the project's existing runner. Wrap synchronous properties in `fc.assert(fc.property(...))`; await `fc.assert(fc.asyncProperty(...))` for asynchronous targets. Specify a bounded `numRuns`; retain the reported seed and shrink path when reproducing a failure. Prefer `fc.commands` with model-based execution for operation sequences when an independent state model adds value.
+Keep fast-check where it already covers the contract. Use [Hegel](https://hegel.dev/) for an existing Hegel suite or a demonstrated generator gap.
+
+Use `fc.assert(fc.property(...))` for synchronous targets and `await fc.assert(fc.asyncProperty(...))` for async targets. Set `numRuns` and retain the seed and shrink path. Use `fc.commands` to compare operation sequences against an independent model.
 
 For Effect, inspect the lockfile and the matching `@effect/vitest` API before writing tests. Effect v3 uses `Arbitrary.make(schema)` from `effect`; v4 uses `Schema.toArbitrary(schema)` and `FastCheck` from `effect/testing`. Keep package generations aligned. Generated schema values describe the decoded type; encoded representations and invalid inputs need their own generators. Run Effects through the project's test layer or runtime and control time where the property depends on it.
 
