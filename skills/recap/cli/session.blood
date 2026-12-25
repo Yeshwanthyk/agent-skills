@@ -1,0 +1,472 @@
+namespace recap_cli
+
+/// A message the user typed. `opens` is false for one sent while the agent was still working.
+pub struct Ask { pub at: str, pub text: str, pub opens: bool }
+
+/// How a check's latest run ended. `.Hidden` means a pipe or a later command took its exit status.
+@derive(Copy, std.Eq)
+pub enum End { Passed, Failed, Hidden, Running }
+
+/// The latest run of one check in one folder. Checks run by the same command share `run` and `proof`.
+pub struct Check { pub name: str, pub dir: str, pub end: End, pub proof: str, pub run: u64, job: str = "", shown: bool = false }
+
+/// What happened between two user messages.
+pub struct Span {
+    pub at: str = "",
+    /// Index of its first message in `Log.asks`.
+    pub first: u64 = 0,
+    pub calls: u64 = 0,
+    pub failed: u64 = 0,
+    pub checks: Vec<Check> = [],
+    pub files: Vec<str> = [],
+    pub dirs: Vec<str> = [],
+    pub prs: Vec<str> = [],
+}
+
+/// Work left running: a background command, a subagent or a delegate.
+pub struct Job { pub id: str, pub what: str, pub at: str, pub status: str }
+
+pub struct Question { pub at: str, pub text: str, pub answer: str }
+
+/// A tool call waiting for its result.
+struct Call { id: str, name: str, cmd: str, what: str }
+
+/// One tool result.
+struct Outcome { id: str, ok: bool, text: str }
+
+/// How a command that may hold checks ended. `job` is its background ID while it runs.
+struct Ran { cmd: str, ok: bool, text: str, job: str = "" }
+
+/// A session as far as it has been read. Every host's log reduces to this.
+pub struct Log {
+    pub host: str = "",
+    pub cwd: str = "",
+    /// Keep the whole session in one span.
+    pub whole: bool = false,
+    /// This is a subagent's own log, where every entry is marked as a side chain.
+    pub child: bool = false,
+    pub asks: Vec<Ask> = [],
+    pub jobs: Vec<Job> = [],
+    pub questions: Vec<Question> = [],
+    /// The span before the latest message, and the one after it.
+    pub before: Span = Span {},
+    pub now: Span = Span {},
+    pub replied: str = "",
+    pub bad_lines: u64 = 0,
+    /// Commands an older Codex logged only as raw calls, which are not read.
+    pub raw_calls: u64 = 0,
+    pub commands: u64 = 0,
+    open: Vec<Call> = [],
+    at: str = "",
+    /// The folder the latest command started in.
+    here: str = "",
+    runs: u64 = 0,
+    /// The agent's last act was a reply, so the next message opens a new turn.
+    idle: bool = true,
+    last_text: str = "",
+}
+
+fn note(mut v: Vec<str>, s: str) { if s != "" && !v.contains(s) { v.push(s.clone()) } }
+
+/// Whether a message is Codex repeating an open question with the user's answer under it.
+fn Log.answers(mut l: Log, text: str) -> bool {
+    for i in 0..l.questions.len() {
+        let q = l.questions[i].text.clone()
+        if l.questions[i].answer == "" && q.len() > 8 && text.starts_with(q) && text.len() > q.len() {
+            l.questions[i].answer = safe(text[q.len()..text.len()].trim(), 200)
+            return true
+        }
+    }
+    false
+}
+
+fn Log.ask(mut l: Log, raw: str) {
+    l.finish_named(raw)
+    // A worker's goal is the brief another agent sent; later messages from agents are not the user's.
+    let text = if l.asks.is_empty() { typed(brief(raw)) } else { typed(raw) }
+    if text == "" || l.answers(text) { return }
+    let opens = l.idle || l.asks.is_empty()
+    if opens && !l.whole {
+        l.before = move l.now
+        l.now = Span { at: l.at.clone(), first: l.asks.len() }
+    }
+    if l.now.at == "" { l.now.at = l.at.clone() }
+    if opens { l.replied = l.last_text.clone() }
+    l.now.note_prs(text)
+    l.asks.push(Ask { at: l.at.clone(), text: safe(text, 260), opens: opens })
+}
+
+fn Log.say(mut l: Log, text: str) {
+    if text.trim() == "" { return }
+    l.idle = true
+    l.last_text = text[0..text.floor_char_boundary(std.num.min(text.len(), 6000))].clone()
+    l.now.note_prs(text)
+}
+
+/// Records each GitHub pull request link in `text`.
+fn Span.note_prs(mut s: Span, text: str) {
+    let parts = text.split("https://github.com/")
+    for i in 1..parts.len() {
+        let p = parts[i].split("/")
+        if p.len() < 4 || p[2] != "pull" { continue }
+        let end: u64 = 0
+        while end < p[3].len() && p[3].byte(end) >= '0' && p[3].byte(end) <= '9' { end += 1 }
+        if end > 0 { note(mut s.prs, "https://github.com/${p[0]}/${p[1]}/pull/${p[3][0..end]}") }
+    }
+}
+
+fn Log.call(mut l: Log, id: str, tool: str, args: std.json.Cursor) fails { std.json.Bad } {
+    l.idle = false
+    l.now.calls += 1
+    if args.kind()? != .Object { return }
+    let name = leaf(tool.replace("__", "/"))
+    match std.text.lower(name) {
+        "edit" | "write" | "multiedit" | "notebookedit" => {
+            let path = args.str_or("file_path", args.str_or("path", args.str_or("notebook_path", "")?)?)?
+            note(mut l.now.files, path)
+        }
+        "taskstop" | "killshell" | "task_cancel" => {
+            let job = args.str_or("task_id", args.str_or("taskId", args.str_or("shell_id", "")?)?)?
+            l.finish(job, "stopped")
+        }
+        "askuserquestion" | "ask_user" | "question" | "request_user_input" | "request_user_input_async" => l.ask_user(args)?
+        "link_pull_request" | "pull_request_create" | "pull_request_merge" => {
+            let raw = std.text.from_utf8_lossy(args.raw()?)
+            l.now.note_prs(raw)
+        }
+        _ => {}
+    }
+    let cmd = args.str_or("command", "")?
+    note(mut l.now.dirs, moved_to(cmd))
+    let what = args.str_or("description", args.str_or("title", "")?)?
+    l.open.push(Call { id: id.clone(), name: name, cmd: cmd, what: what })
+}
+
+fn Log.ask_user(mut l: Log, args: std.json.Cursor) fails { std.json.Bad } {
+    let .Some(list) = args.opt_field("questions")? else {
+        l.questions.push(Question { at: l.at.clone(), text: safe(args.str_or("question", "")?, 220), answer: "" })
+        return
+    }
+    if list.kind()? != .Array { return }
+    let it = list
+    while it.next_elem()? is .Some(q) {
+        if q.kind()? != .Object { continue }
+        let text = q.str_or("question", q.str_or("title", "")?)?
+        l.questions.push(Question { at: l.at.clone(), text: safe(text, 220), answer: "" })
+    }
+}
+
+fn Log.result(mut l: Log, o: Outcome) {
+    let i: u64 = 0
+    while i < l.open.len() && l.open[i].id != o.id { i += 1 }
+    if i == l.open.len() { return }
+    let c = l.open.remove(i) ?? return
+    l.outcome(c, o)
+}
+
+fn Log.outcome(mut l: Log, c: Call, o: Outcome) {
+    l.idle = false
+    if !o.ok { l.now.failed += 1 }
+    let head = o.text[0..o.text.floor_char_boundary(std.num.min(o.text.len(), 700))]
+    if c.name == "delegate_task" || c.name == "task_status" {
+        l.delegated(c, o.text)
+    } else if c.name == "AskUserQuestion" || c.name == "ask_user" || c.name == "question" {
+        // One answer text covers every question in the call.
+        let halves = std.text.splitn(o.text, "\"=\"", 2)
+        let said = if halves.len() == 2 { halves[1].clone() } else { o.text.clone() }
+        let answer = safe(std.text.splitn(said, "\". ", 2)[0], 200)
+        for i in 0..l.questions.len() { if l.questions[i].answer == "" { l.questions[i].answer = answer.clone() } }
+    } else {
+        let id = started_id(head)
+        if id != "" {
+            let what = if c.what != "" { c.what.clone() } else { c.cmd.clone() }
+            l.jobs.push(Job { id: id.clone(), what: safe(what, 90), at: l.at.clone(), status: "" })
+            l.checked(Ran { cmd: c.cmd.clone(), ok: true, text: "", job: id })
+            return
+        }
+    }
+    l.checked(Ran { cmd: c.cmd.clone(), ok: o.ok, text: o.text.clone() })
+}
+
+/// The ID a host gives when it moves work to the background.
+/// The words must open the result, since other output can quote them.
+fn started_id(head: str) -> str {
+    let id = ""
+    if head.starts_with("Command running in background with ID: ") { id = between(head, "with ID: ", ".") }
+    else if head.starts_with("Command did not complete within") || head.starts_with("Command was manually backgrounded") { id = between(head, "ID: ", ")") }
+    else if head.starts_with("Command moved to the background") { id = between(head, "shell ID: ", ")") }
+    else if head.starts_with("Async agent launched") { id = between(head, "agentId: ", "\n").split(" ")[0].clone() }
+    id.trim().clone()
+}
+
+fn Log.delegated(mut l: Log, c: Call, text: str) {
+    let flat = text.replace("\\\"", "\"")
+    let id = between(flat, "\"taskId\":\"", "\"")
+    if id == "" { return }
+    let known = false
+    for j in l.jobs { known = known || j.id == id }
+    if !known && c.name == "delegate_task" {
+        l.jobs.push(Job { id: id.clone(), what: safe(c.what, 90), at: l.at.clone(), status: "" })
+    }
+    for s in ["completed", "failed", "cancelled", "interrupted"] {
+        if flat.contains("\"status\":\"$s\"") { l.finish(id, s) }
+    }
+}
+
+/// Replaces the earlier run of a check in the same folder.
+fn Span.keep(mut s: Span, c: Check) {
+    s.checks = [x.clone() for x in s.checks if x.name != c.name || x.dir != c.dir]
+    s.checks.push(c.clone())
+}
+
+fn Log.checked(mut l: Log, r: Ran) {
+    let found = checks_in(r.cmd, l.here)
+    if found.is_empty() { return }
+    let proof = if r.job != "" { "still running in the background" } else { evidence(r.text) }
+    l.runs += 1
+    for f in found {
+        let end: End = if r.job != "" { .Running } else if !f.shown { .Hidden } else if r.ok { .Passed } else { .Failed }
+        l.now.keep(Check { name: f.name, dir: f.dir, end: end, proof: proof.clone(), run: l.runs, job: r.job.clone(), shown: f.shown })
+    }
+}
+
+/// Settles the checks a background command ran.
+fn Span.finish(mut s: Span, id: str, status: str) {
+    for i in 0..s.checks.len() {
+        if s.checks[i].job != id { continue }
+        s.checks[i].proof = "background run $status; its output is not in the log"
+        s.checks[i].end = if !s.checks[i].shown { .Hidden } else if status == "completed" { .Passed } else { .Failed }
+    }
+}
+
+fn Log.finish(mut l: Log, id: str, status: str) {
+    if id == "" { return }
+    for i in 0..l.jobs.len() { if l.jobs[i].id == id { l.jobs[i].status = status.clone() } }
+    l.now.finish(id, status)
+    l.before.finish(id, status)
+}
+
+/// Marks jobs whose end a host reports in the user's slot.
+fn Log.finish_named(mut l: Log, text: str) {
+    let t = text.trim_start()
+    if t.starts_with("<task-notification>") {
+        let status = between(t, "<status>", "</status>")
+        if status != "" { l.finish(between(t, "<task-id>", "</task-id>"), status) }
+    } else if t.starts_with("Delegated task") {
+        for i in 0..l.jobs.len() {
+            if l.jobs[i].status == "" && t.contains(l.jobs[i].id) { l.jobs[i].status = "finished" }
+        }
+    }
+}
+
+/// Text of a content value that is a string or a list of blocks.
+fn text_of(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    if c.kind()? == .Str { return c.as_str()? }
+    let out: Vec<str> = []
+    if c.kind()? == .Array {
+        let it = c
+        while it.next_elem()? is .Some(b) {
+            if b.kind()? == .Object && b.opt_str("text")? is .Some(t) { out.push(t) }
+        }
+    }
+    std.text.join(out, "\n")
+}
+
+/// One entry of a Claude Code or pi log.
+fn Log.message(mut l: Log, row: std.json.Cursor) fails { std.json.Bad } {
+    let .Some(msg) = row.opt_field("message")? else { return }
+    if msg.kind()? != .Object { return }
+    let .Some(content) = msg.opt_field("content")? else { return }
+    let role = msg.str_or("role", "")?
+    if role == "toolResult" {
+        l.result(Outcome { id: msg.str_or("toolCallId", "")?, ok: !msg.bool_or("isError", false)?, text: text_of(content)? })
+        return
+    }
+    if role == "user" {
+        if row.bool_or("isMeta", false)? || row.bool_or("isCompactSummary", false)? { return }
+        if content.kind()? == .Array {
+            let it = content
+            while it.next_elem()? is .Some(b) {
+                if b.kind()? != .Object || b.str_or("type", "")? != "tool_result" { continue }
+                let text = if b.opt_field("content")? is .Some(c) { text_of(c)? } else { "" }
+                l.result(Outcome { id: b.str_or("tool_use_id", "")?, ok: !b.bool_or("is_error", false)?, text: text })
+            }
+        }
+        l.ask(text_of(content)?)
+        return
+    }
+    if role != "assistant" || content.kind()? != .Array { return }
+    let it = content
+    while it.next_elem()? is .Some(b) {
+        if b.kind()? != .Object { continue }
+        let kind = b.str_or("type", "")?
+        if kind == "text" { l.say(b.str_or("text", "")?) }
+        if kind == "tool_use" || kind == "toolCall" {
+            let .Some(args) = b.opt_field(if kind == "tool_use" { "input" } else { "arguments" })? else { continue }
+            l.call(b.str_or("id", "")?, b.str_or("name", "")?, args)?
+        }
+    }
+}
+
+/// One finished item of a Codex log.
+fn Log.item(mut l: Log, item: std.json.Cursor) fails { std.json.Bad } {
+    let id = item.str_or("id", "")?
+    match item.str_or("type", "")? {
+        "UserMessage" => if item.opt_field("content")? is .Some(c) { l.ask(text_of(c)?) }
+        "AgentMessage" => if item.opt_field("content")? is .Some(c) { l.say(text_of(c)?) }
+        "CommandExecution" => {
+            l.now.calls += 1
+            l.commands += 1
+            l.here = item.str_or("cwd", "")?.replace("file://", "")
+            note(mut l.now.dirs, l.here)
+            let cmd = ""
+            if item.opt_field("command")? is .Some(words) {
+                // The last word of `zsh -lc SCRIPT` is the script.
+                let it = words
+                if words.kind()? == .Array { while it.next_elem()? is .Some(w) { cmd = w.as_str()? } }
+            }
+            let ok = item.i64_or("exit_code", 0)? == 0
+            let out = item.str_or("aggregated_output", "")?
+            l.outcome(Call { id: id.clone(), name: "exec", cmd: cmd, what: "" }, Outcome { id: id, ok: ok, text: out })
+        }
+        "FileChange" => {
+            l.idle = false
+            l.now.calls += 1
+            if item.opt_field("changes")? is .Some(files) {
+                let it = files
+                if files.kind()? == .Object { while it.next_field()? is .Some(f) { note(mut l.now.files, f.key_str()?) } }
+            }
+        }
+        "McpToolCall" => {
+            let .Some(args) = item.opt_field("arguments")? else { return }
+            l.call(id, item.str_or("tool", "")?, args)?
+            let ok = item.str_or("status", "")? != "failed"
+            let text = if item.opt_field("result")? is .Some(r) { std.text.from_utf8_lossy(r.raw()?) } else { "" }
+            l.result(Outcome { id: id, ok: ok, text: text })
+        }
+        _ => {}
+    }
+}
+
+/// Adds one log entry.
+pub fn Log.entry(mut l: Log, line: [u8]) fails { std.json.Bad } {
+    let row = std.json.Cursor.new(line)
+    if row.kind()? != .Object { return }
+    let kind = row.str_or("type", "")?
+    let at = row.str_or("timestamp", "")?
+    if at != "" { l.at = at }
+    match kind {
+        "session_meta" => {
+            l.host = "codex"
+            if row.opt_field("payload")? is .Some(p) { l.cwd = p.str_or("cwd", "")? }
+        }
+        "session" => {
+            l.host = row.str_or("host", "pi")?
+            l.cwd = row.str_or("cwd", "")?
+            l.here = l.cwd.clone()
+        }
+        "event_msg" => {
+            let .Some(p) = row.opt_field("payload")? else { return }
+            if p.str_or("type", "")? != "item_completed" { return }
+            if p.opt_field("item")? is .Some(item) { l.item(item)? }
+        }
+        "response_item" => {
+            // Codex records a question to the user only as a raw call.
+            let .Some(p) = row.opt_field("payload")? else { return }
+            let call = p.str_or("type", "")?
+            if call == "function_call" || call == "custom_tool_call" || call == "local_shell_call" { l.raw_calls += 1 }
+            if call != "function_call" || !p.str_or("name", "")?.starts_with("request_user_input") { return }
+            let args = p.str_or("arguments", "")?
+            l.ask_user(std.json.Cursor.new(std.bytes.of_str(args)))?
+        }
+        "attachment" => {
+            let .Some(a) = row.opt_field("attachment")? else { return }
+            if a.str_or("type", "")? != "queued_command" { return }
+            if a.opt_field("prompt")? is .Some(p) { l.ask(text_of(p)?) }
+        }
+        "queue-operation" => l.finish_named(row.str_or("content", "")?)
+        "user" | "assistant" => {
+            if !l.child && row.bool_or("isSidechain", false)? { return }
+            if l.host == "" { l.host = "claude" }
+            let cwd = row.str_or("cwd", "")?
+            if l.cwd == "" { l.cwd = cwd.clone() }
+            if cwd != "" { l.here = cwd.clone() }
+            l.message(row)?
+            note(mut l.now.dirs, cwd)
+        }
+        "message" => {
+            let cwd = if row.opt_field("message")? is .Some(m) { m.str_or("cwd", "")? } else { "" }
+            if cwd != "" {
+                l.here = cwd.clone()
+                note(mut l.now.dirs, cwd)
+            }
+            l.message(row)?
+        }
+        _ => {}
+    }
+}
+
+/// How much of a log is read at a time.
+const PIECE: u64 = 1 << 20
+
+/// Reads a whole log, holding one piece or one line at a time, whichever is longer.
+pub fn Log.read(mut l: Log, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(fd)
+    let size = std.sys.Fs.size(fd)?
+    let at: u64 = 0
+    let want = PIECE
+    let piece = std.bytes.Bytes.new()
+    while at < size {
+        piece.clear()
+        let n = std.num.min(size - at, want)
+        while piece.len() < n { if std.sys.Fs.read_at(fd, at + piece.len(), n - piece.len(), mut piece)? == 0 { break } }
+        let b = piece.view_of()
+        let from: u64 = 0
+        loop {
+            let end = std.bytes.find_byte(b, from, b.len(), '\n')
+            if end >= b.len() { break }
+            l.take(b[from..end])
+            from = end + 1
+        }
+        if from == 0 {
+            // The last line may still be being written.
+            if at + n >= size || b.len() < n { return }
+            want *= 2
+            continue
+        }
+        at += from
+        want = PIECE
+    }
+}
+
+fn Log.take(mut l: Log, line: [u8]) {
+    if line.len() == 0 { return }
+    try { l.entry(line)? } catch { std.json.Bad { .. } => { l.bad_lines += 1 } }
+}
+
+/// The full path a command opens by moving to, or nothing.
+fn moved_to(cmd: str) -> str {
+    let first = std.text.splitn(cmd.trim_start().replace(";", " ").replace("\n", " "), " ", 3)
+    if first.len() < 2 || first[0] != "cd" { return "" }
+    let dir = std.text.trim_matches(first[1], "\"'")
+    if dir.starts_with("/") { dir.clone() } else { "" }
+}
+
+/// Call once the whole log is read. A session that ended on a reply, such as a finished worker's, is known by that reply.
+pub fn Log.close(mut l: Log) { if l.idle && l.last_text != "" { l.replied = l.last_text.clone() } }
+
+/// Both spans as one, for the report. The latest message is usually the request for this recap.
+pub fn Log.span(l: Log) -> Span {
+    if l.whole || l.before.at == "" { return l.now.clone() }
+    let s = l.before.clone()
+    s.calls += l.now.calls
+    s.failed += l.now.failed
+    for c in l.now.checks {
+        s.keep(c)
+    }
+    for f in l.now.files { note(mut s.files, f) }
+    for d in l.now.dirs { note(mut s.dirs, d) }
+    for p in l.now.prs { note(mut s.prs, p) }
+    s
+}

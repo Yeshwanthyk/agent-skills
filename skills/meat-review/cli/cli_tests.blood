@@ -1,0 +1,175 @@
+/// Tests the rules that decide what a reviewer sees.
+namespace meat_review
+
+const PATCH: str = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1,4 +1,5 @@ def top():\n one\n-two\n+TWO\n+more\n three\n four\n@@ -10,2 +11,1 @@ def low():\n ten\n-gone\n"
+
+fn file_of(text: str) -> File {
+    let f = File { status: "M", old: "a.py", path: "a.py", to: text.len() }
+    measure(text, mut f)
+    f
+}
+
+fn source(old: str, new: str) -> Source { Source { old: Lines.of(old.clone()), new: Lines.of(new.clone()) } }
+
+fn change_of(text: str) -> Change { Change { text: text.clone(), files: [file_of(text)] } }
+
+fn shown(rows: [Row]) -> str {
+    let out = ""
+    for r in rows { out.push("${if r.mark == '+' { "+" } else if r.mark == '-' { "-" } else { "=" }}${r.line} ") }
+    out.trim().clone()
+}
+
+test "records and patches are paired, and a rename keeps both names" {
+    let raw = ":100644 100644 aaaa bbbb M\0a.py\0:100644 100644 cccc dddd R090\0old.go\0new.go\0\0diff --git a/a.py b/a.py\n+x\ndiff --git a/old.go b/new.go\n+y\n"
+    let (files, whole) = split(raw)
+    assert whole && files.len() == 2
+    assert files[1].status == "R" && files[1].old == "old.go" && files[1].path == "new.go"
+    assert raw[files[1].from..files[1].to].contains("+y") && !raw[files[0].from..files[0].to].contains("+y")
+}
+
+test "a missing patch is reported, so files are never shown another file's lines" {
+    let (_, whole) = split(":100644 100644 aaaa bbbb M\0a.py\0:100644 100644 cccc dddd M\0b.py\0\0diff --git a/a.py b/a.py\n+x\n")
+    assert !whole
+}
+
+test "runs and counts come from the hunk headers" {
+    let f = file_of(PATCH)
+    assert f.added == 2 && f.removed == 2 && f.hunks.len() == 2
+    let h = f.hunks[0]
+    assert h.a == 2 && h.an == 1 && h.b == 2 && h.bn == 2
+    let g = f.hunks[1]
+    assert g.a == 11 && g.an == 1 && g.b == 11 && g.bn == 0
+}
+
+test "the gutter gives each line its place on the side it is on" {
+    let out = std.bytes.Bytes.new()
+    number(PATCH, file_of(PATCH), mut out)
+    let text = std.text.from_utf8_lossy(out)
+    assert text.contains("    1     1 |  one\n")
+    assert text.contains("    2       | -two\n")
+    assert text.contains("          2 | +TWO\n")
+    assert text.contains("    3     4 |  three\n")
+    assert text.contains("   11       | -gone\n")
+}
+
+test "an excerpt puts removed lines above what replaced them, on either side" {
+    let f = file_of(PATCH)
+    assert shown(excerpt(f, Keep { start: 1, end: 4 }, 11)) == "=1 -2 +2 +3 =4"
+    assert shown(excerpt(f, Keep { side: "old", start: 1, end: 3 }, 11)) == "=1 +2 +3 -2 =3"
+    assert shown(excerpt(f, Keep { start: 11, end: 20 }, 11)) == "=11 -11"
+}
+
+test "folds and imports are hidden for their own reason" {
+    let text = "diff --git a/a.py b/a.py\n@@ -0,0 +1,6 @@\n+import os\n+def f():\n+    a\n+    b\n+    c\n+    return a\n"
+    let bs = blocks(file_of(text), source("", "import os\ndef f():\n    a\n    b\n    c\n    return a\n"), Keep { start: 1, end: 6, fold: [Fold { start: 3, end: 5 }] })
+    assert std.text.join([b.hidden.clone() for b in bs], ",") == "imports,,fold,"
+    assert hidden_label(bs[2]) == "⋯ 3 lines (3 changed)"
+}
+
+test "an import block is hidden to its last line" {
+    let js = import_lines("a.ts", Lines.of("import {\n  a,\n} from 'x'\nrun()\n"))
+    assert js[0] && js[1] && js[2] && !js[3]
+    let go = import_lines("a.go", Lines.of("import (\n\t\"fmt\"\n)\nfunc f() {}\n"))
+    assert go[2] && !go[3]
+    let py = import_lines("a.py", Lines.of("from a import (\n    b,\n)\nx = 1\n"))
+    assert py[2] && !py[3]
+}
+
+test "a moved block is found once, and a repeated one is left alone" {
+    let body = "alpha()\nbeta()\ngamma()\ndelta()\n"
+    let gone = std.text.join(["-$l" for l in body.lines()], "\n")
+    let came = std.text.join(["+    $l" for l in body.lines()], "\n")
+    let text = "diff --git a/a.py b/a.py\n@@ -1,4 +0,0 @@\n$gone\n@@ -40,0 +50,4 @@\n$came\n"
+    let found = moves(change_of(text))
+    assert found.len() == 1 && show_move(found[0]) == "a.py:-1..4 ↔ a.py:+50..53"
+    assert moves(change_of("$text@@ -80,0 +90,4 @@\n$came\n")).is_empty()
+}
+
+test "only tests whose lines changed are listed" {
+    let py = "import x\n\ndef test_one():\n    assert 1\n\n@mark.slow\ndef test_two():\n    assert 2\n"
+    let hit = changed_tests("tests/test_a.py", py, [Hunk { a: 8, an: 1, b: 8, bn: 1 }])
+    assert hit.len() == 1 && hit[0].0 == 7 && hit[0].1 == "test_two"
+    assert changed_tests("src/a.py", py, [Hunk { a: 8, an: 1, b: 8, bn: 1 }]).is_empty()
+    let rs = "fn helper() {}\n#[test]\nfn works() {\n    ok();\n}\n"
+    let one = changed_tests("src/lib.rs", rs, [Hunk { a: 4, an: 1, b: 4, bn: 1 }])
+    assert one.len() == 1 && one[0].1 == "works"
+}
+
+test "generated files are known by path or header, not by a mention" {
+    assert generated_path("web/yarn.lock") && generated_path("api/gen/x.go") && !generated_path("src/general.go")
+    assert generated_head("// Code generated by protoc. DO NOT EDIT.\n")
+    assert !generated_head("// This file explains how code is made.\n")
+}
+
+test "a reading needs only judgement: the rest is filled in" {
+    let c = change_of(PATCH)
+    c.files.push(File { status: "M", old: "yarn.lock", path: "yarn.lock", generated: true, added: 9 })
+    c.files.push(File { status: "M", old: "b.py", path: "b.py", added: 1 })
+    c.cases.push(Case { id: "t1", path: "a.py", line: 2, name: "test_two" })
+    c.cases.push(Case { id: "t2", path: "a.py", line: 9, name: "test_nine" })
+    let r = Reading { files: [Item { path: "a.py", keep: [Keep { start: 1, end: 3 }] }], tests: [TestCase { id: "t1", verdict: "real" }] }
+    let notes = std.text.join(fill(mut r, c), "\n")
+    assert r.files[0].kind == "core" && r.files[0].verdict == "look"
+    assert r.files.len() == 2 && r.files[1].kind == "generated" && r.files[1].verdict == "skip"
+    assert r.tests[0].name == "test_two" && r.tests[0].line == 2
+    assert notes.contains("not covered: b.py") && notes.contains("t2 test_nine") && !notes.contains("t1")
+}
+
+test "every way a reading can miss the change is an error" {
+    let c = change_of(PATCH)
+    let src: Map<str, Source> = Map.new()
+    src.insert("a.py", source("one\ntwo\n", "one\nTWO\nmore\n"))
+    let r = Reading {
+        tier: "S",
+        steps: [Step { title: "one" }, Step { title: "a title of five words" }],
+        files: [
+            Item { path: "a.py", kind: "core", verdict: "look", keep: [Keep { step: 1, start: 2, end: 9 }, Keep { step: 1, start: 1, end: 2, fold: [Fold { start: 2, end: 3 }] }] },
+            Item { path: "gone.py", kind: "core", verdict: "look" },
+        ],
+        findings: [Finding { id: "x1", file: "a.py", line: 7, severity: "bad" }],
+        tests: [TestCase { id: "t9", verdict: "real" }],
+    }
+    let all = std.text.join(validate(r, src, c), "\n")
+    for want in ["summary is missing", "over 4 words", "new 2-9 is past line 3", "fold 2-3 is outside its keep range 1-2", "gone.py: not in this change", "new line 7-7 is outside 1-3", "x1: severity must be one of", "no changed test has this id", "step 2: no kept range"] {
+        assert all.contains(want)
+    }
+}
+
+test "a taste rule joins its section, or starts one" {
+    let text = "# Taste\n\n## Quality\n\n- a\n\n## Tests\n\n- b\n"
+    assert add_rule(text, "Quality", "new") == "# Taste\n\n## Quality\n\n- a\n- new\n\n## Tests\n\n- b\n"
+    assert add_rule(text, "Tests", "new").ends_with("- b\n- new\n")
+    assert add_rule(text, "Style", "new").ends_with("- b\n\n## Style\n\n- new\n")
+}
+
+test "text from the diff cannot become markup" {
+    assert !esc("<script>\"&").contains("<") && esc("a\"b") == "a&quot;b"
+    assert !prose("see `<b>` and <i>").contains("<b>") && !prose("<i>").contains("<i>")
+}
+
+/// Commits one file, changes it, and reads the working tree through the real git.
+fn reads_repo(dir: str) -> str needs { std.sys.Fs, std.sys.Process } fails { Stop } {
+    save("$dir/a.txt", "one\ntwo\n")?
+    let out = ""
+    for args in ["init -q", "add .", "-c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm x"] {
+        let all: Vec<str> = ["-C", dir.clone()]
+        for a in args.split(" ") { all.push(a.clone()) }
+        out.push(git(all)?)
+    }
+    save("$dir/a.txt", "one\nTWO\n")?
+    git(["-C", dir.clone(), "diff", "--raw", "-z", "-p", "--no-abbrev", "HEAD"])?
+}
+
+test "what git prints is what split expects" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("meat")?
+        let r = try reads_repo(t.path())
+        t.close_quiet()
+        let text = r?
+        let (files, whole) = split(text)
+        assert whole && files.len() == 1 && files[0].path == "a.txt"
+        let f = files[0]
+        measure(text, mut f)
+        assert f.added == 1 && f.removed == 1
+    }
+}

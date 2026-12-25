@@ -1,0 +1,198 @@
+/// What git knows about a repo: its checkouts, its cowt config, and running git and hook commands in it.
+namespace cowt_cli
+
+pub struct Stop { msg: str }
+
+/// One checkout of the repo.
+pub struct Tree {
+    path: str,
+    branch: str = "",
+    detached: bool = false,
+    locked: bool = false,
+}
+
+pub struct Repo {
+    /// The checkout this was opened from.
+    root: str,
+    git_dir: str,
+    /// The git directory every checkout shares.
+    common: str,
+    /// The main checkout first, as git lists them.
+    trees: Vec<Tree>,
+}
+
+pub fn Repo.main(r: Repo) -> str { r.trees[0].path.clone() }
+
+pub fn Repo.is_linked(r: Repo) -> bool { r.git_dir != r.common }
+
+pub fn Repo.branch(r: Repo) -> str {
+    for t in r.trees { if t.path == r.root { return t.branch.clone() } }
+    ""
+}
+
+pub fn say(msg: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("cowt: $msg") }
+
+fn run(cmd: std.sys.Command) -> Option<str> needs { std.sys.Process } {
+    let r = try std.sys.Process.run_status(cmd)
+    let .Ok(out) = r else { return .None }
+    if out.status == (.Code { code: 0 }) { .Some(out.stdout.clone()) } else { .None }
+}
+
+/// The program's output, or `.None` when it fails.
+pub fn output(program: str, move args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = move args
+    cmd.stderr = .Null
+    run(cmd)
+}
+
+pub fn git(dir: str, args: [str]) -> Option<str> needs { std.sys.Process } {
+    let all: Vec<str> = ["-C", dir.clone()]
+    for a in args { all.push(a.clone()) }
+    output("git", move all)
+}
+
+/// Runs a command for its effect, with everything it prints on stderr: stdout only ever carries a path.
+pub fn shown(dir: str, args: [str]) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", "exec \"$$@\" </dev/null 1>&2", "sh"]
+    for a in args { cmd.args.push(a.clone()) }
+    cmd.cwd = dir.clone()
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    run(cmd) is .Some(_)
+}
+
+pub fn parse_trees(porcelain: str) -> Vec<Tree> {
+    let out: Vec<Tree> = []
+    for line in porcelain.lines() {
+        let (key, value) = cut(line, " ")
+        if key == "worktree" {
+            out.push(Tree { path: value })
+            continue
+        }
+        if out.is_empty() { continue }
+        let last = out.len() - 1
+        if key == "branch" { out[last].branch = if value.starts_with("refs/heads/") { value[11..value.len()].clone() } else { value.clone() } }
+        if key == "detached" { out[last].detached = true }
+        if key == "locked" { out[last].locked = true }
+    }
+    move out
+}
+
+/// Text before and after the first separator; the second part is empty when there is none.
+pub fn cut(s: str, sep: str) -> (str, str) {
+    let r = try s.split_once(sep)
+    if r is .Ok(p) { (p.before.clone(), p.after.clone()) } else { (s.clone(), "") }
+}
+
+pub fn open(dir: str) -> Repo needs { std.sys.Process, std.tasks.Tasks } fails { Stop } {
+    // Together, since a git start is most of what a small seed costs.
+    let (facts, listed) = all {
+        git(dir, ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-dir", "--git-common-dir"]) ?? ""
+        git(dir, ["worktree", "list", "--porcelain"]) ?? ""
+    }
+    let l = facts.lines()
+    if l.len() != 3 { fail Stop { msg: "$dir: not a git worktree" } }
+    let trees = parse_trees(listed)
+    if trees.is_empty() { fail Stop { msg: "$dir: git worktree list failed" } }
+    Repo { root: l[0].clone(), git_dir: l[1].clone(), common: l[2].clone(), trees }
+}
+
+// --- config ---
+
+pub struct Config {
+    entries: Vec<(str, str)> = [],
+    /// Turned off by `--no-hooks` and `COWT_NO_HOOKS=1`.
+    hooks: bool = true,
+}
+
+/// Reads `git config -z --list` output, where a key and its value are split by the first newline.
+pub fn Config.add(mut c: Config, listed: str) {
+    for e in listed.split("\0") { if e != "" { c.entries.push(cut(e, "\n")) } }
+}
+
+pub fn Config.all(c: Config, key: str) -> Vec<str> { [v.clone() for (k, v) in c.entries if k == key && v != ""] }
+
+pub fn Config.last(c: Config, key: str, default: str) -> str {
+    let all = c.all(key)
+    if all.is_empty() { default.clone() } else { all[all.len() - 1].clone() }
+}
+
+pub fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let r = try std.sys.Fs.stat(path)
+    if r is .Ok(st) { st.kind is .File } else { false }
+}
+
+pub fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let r = try std.sys.Fs.stat(path)
+    if r is .Ok(st) { st.kind is .Dir } else { false }
+}
+
+/// Whether anything is there, a dangling link included.
+pub fn present(path: str) -> bool needs { std.sys.Fs } {
+    let r = try std.sys.Fs.lstat(path)
+    r is .Ok(_)
+}
+
+pub fn list_dir(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    let r = try std.sys.Fs.list(dir)
+    if move r is .Ok(entries) { move entries } else { [] }
+}
+
+/// The path above this one, or "" at the top.
+pub fn parent_of(path: str) -> str { (std.path.parent_view(path) ?? "").to_owned() }
+
+pub fn name_of(path: str) -> str { (std.path.file_name_view(path) ?? "").to_owned() }
+
+pub fn one_of(s: str, names: [str]) -> bool {
+    for n in names { if n == s { return true } }
+    false
+}
+
+/// A text file's contents; "" when it is missing or not text.
+pub fn text_of(path: str) -> str needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    text ?? ""
+}
+
+/// A path under `dir`, which may be "" for the root itself.
+pub fn under(dir: str, name: str) -> str { if dir == "" { name.clone() } else { "$dir/$name" } }
+
+pub fn config_files(r: Repo) -> Vec<str> needs { std.sys.Fs } {
+    let both: Vec<str> = ["${r.main()}/.cowt", "${r.common}/cowt"]
+    [f.clone() for f in both if is_file(f)]
+}
+
+/// The committed `.cowt`, then this machine's `.git/cowt`.
+pub fn config(r: Repo) -> Config needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let c = Config { hooks: std.sys.Env.var("COWT_NO_HOOKS") != .Some("1") }
+    for f in config_files(r) {
+        if output("git", ["config", "-f", f.clone(), "-z", "--list"]) is .Some(text) { c.add(text) } else { say("ignoring $f: git cannot parse it") }
+    }
+    move c
+}
+
+// --- hooks ---
+
+/// What a repo's hooks learn through COWT_* variables.
+pub struct Event {
+    main: str,
+    tree: str,
+    branch: str,
+    drift: str = "",
+}
+
+/// Runs each command of one phase in a login shell, stopping at the first that fails.
+pub fn run_hooks(phase: str, c: Config, ev: Event, dir: str) needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Stop } {
+    if !c.hooks { return }
+    for line in c.all("hook.$phase") {
+        say("$phase: $line")
+        let name = name_of(ev.tree)
+        let ok = shown(dir, [
+            "/usr/bin/env", "COWT_SOURCE=${ev.main}", "COWT_DESTINATION=${ev.tree}", "COWT_NAME=$name",
+            "COWT_BRANCH=${ev.branch}", "COWT_DRIFT=${ev.drift}", std.sys.Env.var("SHELL") ?? "/bin/sh", "-lc", line.clone(),
+        ])
+        if !ok { fail Stop { msg: "$phase failed: $line" } }
+    }
+}

@@ -1,0 +1,170 @@
+/// Small text and file helpers shared by the commands.
+namespace skills_tool
+
+/// A message for the user; the program prints it and exits 1.
+pub struct Stop { pub msg: str }
+
+pub fn stop(msg: str) fails { Stop } { fail Stop { msg: msg.clone() } }
+
+/// The repo, set by `scripts/skills`; tests run from `tools/skills`.
+pub fn repo() -> str needs { std.sys.Env } {
+    let root = std.sys.Env.var("REPO_DIR") ?? "${std.sys.Env.var("PWD") ?? "."}/../.."
+    std.path.normalize(root)
+}
+
+/// `path` made absolute, with a leading `~/` expanded. Links are left as given.
+pub fn full(path: str) -> str needs { std.sys.Env } {
+    if path == "~" || path.starts_with("~/") {
+        return std.path.normalize("${std.sys.Env.var("HOME") ?? "."}${path[1..path.len()]}")
+    }
+    if path.starts_with("/") { return std.path.normalize(path) }
+    std.path.normalize("${std.sys.Env.var("PWD") ?? "."}/$path")
+}
+
+pub fn read(path: str) -> str needs { std.sys.Fs } fails { Stop } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => { fail Stop { msg: "$path: cannot read file" } }
+        std.Malformed { .. } => { fail Stop { msg: "$path: not UTF-8 text" } }
+    }
+}
+
+pub fn write(path: str, text: str) needs { std.sys.Fs } fails { Stop } {
+    try {
+        std.sys.Fs.make_dir_all(dir_of(path))?
+        std.sys.write_text(path, text)?
+    } catch { std.sys.IoError { .. } => { fail Stop { msg: "$path: cannot write file" } } }
+}
+
+pub fn say(text: str) needs { std.sys.Stdio } fails { Stop } {
+    try { std.sys.Stdio.write_out(std.bytes.of_str(text))? } catch { std.sys.IoError { .. } => { fail Stop { msg: "cannot write output" } } }
+}
+
+pub fn dir_of(path: str) -> str { try { std.path.parent(path)? } catch { std.NotFound { .. } => "." } }
+
+pub fn leaf(path: str) -> str { try { std.path.file_name(path)? } catch { std.NotFound { .. } => path.clone() } }
+
+/// The file name without its last extension.
+pub fn stem(path: str) -> str {
+    let name = leaf(path)
+    let dot = try { name.rfind(".")? } catch { std.NotFound { .. } => 0 }
+    if dot > 0 { name[0..dot].clone() } else { name }
+}
+
+/// Links count as what they point at.
+pub fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?.kind == .File } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?.kind == .Dir } catch { std.sys.IoError { .. } => false }
+}
+
+/// Names in `dir`, sorted; none when it cannot be listed.
+pub fn names_in(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => [] }
+    let out: Vec<str> = [e.name.clone() for e in entries]
+    out.sort()
+    out
+}
+
+/// Every file under `dir`, relative to it, in path order. Generated and Finder files are left out.
+pub fn files_under(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    walk(dir, "", mut out)
+    out
+}
+
+fn walk(dir: str, rel: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    for name in names_in(dir) {
+        if name == ".DS_Store" || name == "__pycache__" || name == ".blood" { continue }
+        let path = "$dir/$name"
+        if is_dir(path) { walk(path, "$rel$name/", mut out) } else if is_file(path) { out.push("$rel$name") }
+    }
+}
+
+/// `skills/*/SKILL.md` folder names, sorted.
+pub fn skill_names(skills: str) -> Vec<str> needs { std.sys.Fs } {
+    [n.clone() for n in names_in(skills) if is_file("$skills/$n/SKILL.md")]
+}
+
+/// Splits at the first `sep`.
+pub fn cut(text: str, sep: str) -> Option<(str, str)> {
+    try {
+        let p = std.text.split_once(text, sep)?
+        .Some((p.before.clone(), p.after.clone()))
+    } catch { std.NotFound { .. } => .None }
+}
+
+/// The text before the first `sep`, or all of it.
+pub fn before(text: str, sep: str) -> str {
+    if cut(text, sep) is .Some(p) { p.0.clone() } else { text.clone() }
+}
+
+/// The byte offset after `n` characters.
+fn char_end(s: str, n: u64) -> u64 {
+    let i: u64 = 0
+    let seen: u64 = 0
+    while i < s.len() && seen < n {
+        i += 1
+        while i < s.len() && !s.is_char_boundary(i) { i += 1 }
+        seen += 1
+    }
+    i
+}
+
+pub fn first_chars(s: str, n: u64) -> str { s[0..char_end(s, n)].clone() }
+
+pub fn last_chars(s: str, n: u64) -> str {
+    let count = s.char_count()
+    if count <= n { return s.clone() }
+    s[char_end(s, count - n)..s.len()].clone()
+}
+
+/// Names as a list a person can read: `['how', 'plan']`.
+pub fn listed(names: Vec<str>) -> str {
+    let quoted: Vec<str> = []
+    for n in names {
+        let text = n.replace("\\", "\\\\").replace("\n", "\\n").replace("\t", "\\t")
+        quoted.push(if text.contains("'") && !text.contains("\"") { "\"$text\"" } else { "'${text.replace("'", "\\'")}'" })
+    }
+    "[${std.text.join(quoted, ", ")}]"
+}
+
+pub fn joined(names: Vec<str>, sep: str) -> str { std.text.join(names, sep) }
+
+pub fn add_new(mut v: Vec<str>, s: str) { if !v.contains(s) { v.push(s.clone()) } }
+
+pub fn sorted(names: Vec<str>) -> Vec<str> {
+    let out = names.clone()
+    out.sort()
+    out
+}
+
+/// `s` padded with spaces to `width` characters.
+pub fn pad(s: str, width: u64) -> str {
+    let out = s.clone()
+    let n = s.char_count()
+    if n < width { out.push(std.text.repeat(" ", width - n)) }
+    out
+}
+
+/// What a command run in `cwd` prints, whatever its exit code.
+pub fn output(program: str, args: Vec<str>, cwd: str) -> str needs { std.sys.Process } fails { Stop } {
+    let c = std.sys.command(program)
+    c.args = args.clone()
+    c.cwd = cwd.clone()
+    try { std.sys.Process.run_status(c)?.stdout } catch { std.sys.IoError { .. } => { fail Stop { msg: "cannot run $program" } } }
+}
+
+pub fn number(text: str) -> Option<u64> {
+    try { .Some(std.text.parse_u64(text)?) } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+}
+
+/// The first `n` hex digits of the SHA-256.
+pub fn sha(bytes: [u8], n: u64) -> str {
+    let digest: Vec<u8> = [b for b in std.crypto.sha256(bytes)]
+    std.text.to_hex(digest)[0..n].clone()
+}

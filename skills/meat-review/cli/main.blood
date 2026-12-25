@@ -1,0 +1,191 @@
+/// Turns a git comparison and a reviewer's reading of it into a review shown from the real files.
+namespace meat_review
+
+pub const USAGE: str = r#"usage: meat-review COMMAND [scope]
+
+  triage                        files, sizes, touched functions and seams: enough to pick a depth
+  prompt [-o FILE]              rubric, taste, moves, changed tests and the numbered patches
+  show READING.json             check a reading against git, then print it with its code
+      [--only s2 | s2.1]        one step or range
+      [--page OUT.html]         write a page for a chat frame instead; prints its path
+  publish READING.json [--author NAME]   send a reading to kvim
+  taste show | taste add --section NAME --text RULE [--repo]
+
+scope: nothing (HEAD to working tree), --ref SHA^! | A...B | A..B | REV, and --file PATH.
+prompt --budget KB caps the patches (200). show --max-code N caps the code lines (120)."#
+
+/// A message for the user; the program prints it and exits 1.
+pub struct Stop { pub msg: str }
+
+pub fn stop(msg: str) fails { Stop } { fail Stop { msg: msg.clone() } }
+
+/// Command-line options, with everything else in `rest`.
+pub struct Opts {
+    pub scope: Scope = Scope {},
+    pub out: str = "",
+    pub page: str = "",
+    pub only: str = "",
+    pub author: str = "meat-review",
+    pub section: str = "",
+    pub text: str = "",
+    pub repo: bool = false,
+    pub budget: u64 = 200,
+    pub max_code: u64 = 120,
+    pub rest: Vec<str> = [],
+}
+
+fn number_option(name: str, v: str) -> u64 fails { Stop } {
+    try { std.num.parse_u64(v)? } catch { std.Malformed { .. } | std.Overflow { .. } => { fail Stop { msg: "$name needs a number, not $v" } } }
+}
+
+pub fn options(args: [str]) -> Opts fails { Stop } {
+    let o = Opts {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "--repo" {
+            o.repo = true
+            continue
+        }
+        // Older kvim notes still pass this; publishing has no other target.
+        if a == "--kvim" { continue }
+        if !a.starts_with("-") {
+            o.rest.push(a)
+            continue
+        }
+        if i >= args.len() { stop("$a: unknown option, or it needs a value; see meat-review --help")? }
+        let v = args[i].clone()
+        i += 1
+        match a {
+            "--ref" => { o.scope.rev = v }
+            "--file" => { o.scope.file = v }
+            "-o" => { o.out = v }
+            "--page" => { o.page = v }
+            "--only" => { o.only = v }
+            "--author" => { o.author = v }
+            "--section" => { o.section = v }
+            "--text" => { o.text = v }
+            "--budget" => { o.budget = number_option(a, v)? }
+            "--max-code" => { o.max_code = number_option(a, v)? }
+            _ => { stop("unknown option $a; see meat-review --help")? }
+        }
+    }
+    o
+}
+
+/// The skill's folder, set by `scripts/meat-review`; tests run from `cli`.
+pub fn skill(path: str) -> str needs { std.sys.Env } {
+    let root = std.sys.Env.var("SKILL_DIR") ?? ".."
+    "$root/$path"
+}
+
+pub fn run(program: str, move args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { Stop } {
+    let cmd = std.sys.command(program)
+    cmd.args = move args
+    try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => { fail Stop { msg: "could not run $program; is it installed?" } }
+    }
+}
+
+pub fn ok(o: std.sys.Output) -> bool { o.status == .Code { code: 0 } }
+
+pub fn read(path: str) -> str needs { std.sys.Fs } fails { Stop } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => { fail Stop { msg: "$path: cannot read file" } }
+        std.Malformed { .. } => { fail Stop { msg: "$path: not UTF-8 text" } }
+    }
+}
+
+pub fn save(path: str, text: str) needs { std.sys.Fs } fails { Stop } {
+    try {
+        let dir = std.path.parent(path) ?? ""
+        if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
+        std.sys.write_text(path, text)?
+    } catch {
+        std.sys.IoError { .. } => { fail Stop { msg: "$path: cannot write file" } }
+    }
+}
+
+/// Splits at the first `sep`.
+pub fn cut(text: str, sep: str) -> Option<(str, str)> {
+    try {
+        let p = std.text.split_once(text, sep)?
+        .Some((p.before.clone(), p.after.clone()))
+    } catch { std.NotFound { .. } => .None }
+}
+
+/// Splits at the last `sep`.
+pub fn cut_last(text: str, sep: str) -> Option<(str, str)> {
+    try {
+        let p = std.text.rsplit_once(text, sep)?
+        .Some((p.before.clone(), p.after.clone()))
+    } catch { std.NotFound { .. } => .None }
+}
+
+pub fn say(text: str) needs { std.sys.Stdio } { print("$text\n") }
+
+fn print(text: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(std.bytes.of_str(text))? } catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("could not write to stdout") }
+    }
+}
+
+/// `path` from `dir`, unless it is already absolute or empty.
+fn from_dir(dir: str, path: str) -> str {
+    if path.is_empty() || path.starts_with("/") { return path.clone() }
+    std.path.join(dir, path)
+}
+
+/// Makes the user's paths absolute: the launcher runs this program from the repository's top folder, where git's paths start.
+fn anchor(mut o: Opts) needs { std.sys.Env } {
+    let here = std.sys.Env.var("FROM_DIR") ?? "."
+    o.out = from_dir(here, o.out)
+    o.page = from_dir(here, o.page)
+    if o.rest.len() > 0 { o.rest[0] = from_dir(here, o.rest[0]) }
+}
+
+fn dispatch(cmd: str, args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop } {
+    let o = options(args)?
+    if cmd == "taste" {
+        if o.repo { git(["rev-parse", "--show-toplevel"])? }
+        taste(o)?
+        return 0
+    }
+    if !one_of(cmd, ["triage", "prompt", "show", "publish"]) { stop("unknown command $cmd; see meat-review --help")? }
+    anchor(mut o)
+    let c = load(o.scope)?
+    match cmd {
+        "triage" => { say(triage(c)); 0 }
+        "prompt" => {
+            let text = prompt(c, o.budget * 1024)?
+            if o.out.is_empty() {
+                print(text)
+                return 0
+            }
+            save(o.out, text)?
+            say("wrote ${o.out} (${text.len() / 1024} KB, ${c.files.len()} files)")
+            0
+        }
+        _ => {
+            if o.rest.len() != 1 { stop("$cmd needs one READING.json")? }
+            reading_cmd(cmd, move c, o)?
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
+            std.sys.Stdio.eprintln(USAGE)
+            return 1
+        }
+        try { dispatch(args[0], args[1..args.len()])? } catch {
+            Stop { msg } => {
+                std.sys.Stdio.eprintln(msg)
+                1
+            }
+        }
+    }
+}

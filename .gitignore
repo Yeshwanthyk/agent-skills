@@ -5,3 +5,4 @@ node_modules/
 eval/results/
 __pycache__/
 tools/skill-map/skill-map.html
+.blood/

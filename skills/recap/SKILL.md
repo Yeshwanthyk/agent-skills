@@ -9,7 +9,19 @@ Read-only. Use [resume](../yesh-router/playbooks/resume.md) for earlier sessions
 
 ## Gather
 
-Start at the last human message before this request. Include unresolved decisions from earlier. Check current PRs, runs, branches and workers relevant to the question. Distinguish reports from verified results and flag anything you couldn't check.
+Run this first, and write from what it prints:
+
+```sh
+<recap>/scripts/recap            # work since the last turn began
+<recap>/scripts/recap --all      # the whole session
+<recap>/scripts/recap ID --no-pr # a worker, by session or agent ID
+```
+
+It reads the session's own log and the live git and pull request state, so skip re-running those. A restatement of the goal needs only the conversation.
+
+- LAST REPLY is a claim. Call something verified only when CHECKS or the live state shows it.
+- Look up only what the question still needs: anything under NOT CHECKED, a check marked `exit hidden` whose output line doesn't settle it, a worker still running.
+- If it finds no log, use the conversation, `git status` and `gh pr view`.
 
 ## Write
 
@@ -17,7 +29,7 @@ Start at the last human message before this request. Include unresolved decision
 - **Status.** Lead with blockers or the requested worker's state. Account for each requested outcome, what changed for the user and what remains. Name work by purpose. Omit internal IDs unless needed to act.
 - **Decisions.** Include only calls the user must make. Give the options, tradeoffs, recommendation and consequence of waiting. Put prerequisites and irreversible steps first.
 
-Aim for under 180 words. Cut background before decisions. Use [emphasis](../emphasis/SKILL.md) for a requested board.
+Aim for under 180 words. Cut background before decisions. Use [viz](../viz/SKILL.md) for a requested board.
 
 ## Show
 

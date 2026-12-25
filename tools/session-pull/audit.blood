@@ -1,0 +1,503 @@
+/// Reports how recent Claude Code and pi sessions picked up the skills in this repo.
+/// Each stdin line is a host (`claude` or `pi`), a tab and a transcript path; `--json` prints rows
+/// instead of a table.
+namespace session_pull.audit
+
+/// One user turn: whether the reminder hook fired, a tool ran, and a `Method:` line appeared.
+@derive(std.Json, Copy)
+pub struct Turn {
+    pub hook: bool = false,
+    pub work: bool = false,
+    pub header: bool = false,
+}
+
+/// What one session read, claimed and did.
+@derive(std.Json)
+pub struct Row {
+    pub host: str = "",
+    pub session: str = "",
+    pub path: str = "",
+    pub mtime: i64 = 0,
+    pub mode_on: bool = false,
+    pub method_lines: u64 = 0,
+    pub used_lines: u64 = 0,
+    pub skills: Vec<str> = [],
+    pub playbooks: Vec<str> = [],
+    pub principles: Vec<str> = [],
+    pub unread_claims: Vec<str> = [],
+    pub todo_calls: u64 = 0,
+    pub spawns: u64 = 0,
+    pub old_router: bool = false,
+    pub text_diagrams: u64 = 0,
+    pub turns: Vec<Turn> = [],
+}
+
+/// A row while its transcript is being read.
+pub struct Scan {
+    pub row: Row,
+    /// Text of the last `Used:` line.
+    pub used: str = "",
+    /// Opening text of each turn, to drop resent prompts and forked sessions.
+    pub prompts: Vec<str> = [],
+    /// Whether assistant activity belongs to the last turn in `row.turns`.
+    pub open: bool = false,
+    /// Lines that were not the JSON expected; they are skipped.
+    pub bad_lines: u64 = 0,
+    pub modified_ns: i64 = 0,
+}
+
+const MODE: str = "yesh-router"
+
+fn is_word(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_'
+}
+
+fn is_name(b: u8) -> bool { is_word(b) || b == '-' }
+
+/// End of the run of name bytes that starts at `at`.
+fn name_end(s: [u8], at: u64) -> u64 {
+    let i = at
+    while i < s.len() && is_name(s[i]) { i += 1 }
+    i
+}
+
+fn add(mut v: Vec<str>, name: str) {
+    if !v.contains(name) { v.push(name.clone()) }
+}
+
+fn one_of(s: str, names: Vec<str>) -> bool { names.contains(s) }
+
+/// The first `n` characters of `s`.
+fn first_chars(s: str, n: u64) -> str {
+    let i: u64 = 0
+    let seen: u64 = 0
+    while i < s.len() && seen < n {
+        i += 1
+        while i < s.len() && !s.is_char_boundary(i) { i += 1 }
+        seen += 1
+    }
+    s[0..i].clone()
+}
+
+fn Scan.loaded(mut sc: Scan, name: str) {
+    if name == MODE { sc.row.mode_on = true } else { add(mut sc.row.skills, name) }
+}
+
+/// `<at><stem>.md`: the stem, when a file name of that shape starts at `at`.
+fn md_stem(s: str, at: u64) -> Option<str> {
+    let end = name_end(s, at)
+    if end > at && std.text.matches_at(s, end, ".md") { .Some(s[at..end].clone()) } else { .None }
+}
+
+/// Records every skill, playbook and principle path named in a tool call's arguments.
+pub fn Scan.paths(mut sc: Scan, s: str) {
+    if !s.contains(".md") { return }
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        i += 1
+        // A path part starts the text or follows a space, quote, slash or similar.
+        if !(c == ' ' || c == '\'' || c == '"' || c == '=' || c == '/' || c == '(' || c == '<' || c == ':') { continue }
+        if i >= b.len() || !std.text.is_ascii_lower(b[i]) { continue }
+        let end = name_end(b, i)
+        if end >= b.len() || b[end] != '/' { continue }
+        let at = end + 1
+        if std.text.matches_at(s, at, "SKILL.md") {
+            let name = s[i..end].clone()
+            sc.loaded(name)
+            i = at + 8
+            continue
+        }
+        if s[i..end] != MODE { continue }
+        if std.text.matches_at(s, at, "playbooks/") {
+            if md_stem(s, at + 10) is .Some(n) { add(mut sc.row.playbooks, n) }
+        } else if std.text.matches_at(s, at, "references/principles/") {
+            if md_stem(s, at + 22) is .Some(n) { add(mut sc.row.principles, n) }
+        }
+    }
+}
+
+/// Records skills whose text the host loaded into a user message.
+fn Scan.loaded_text(mut sc: Scan, text: str) {
+    let claude = text.split("Base directory for this skill: ")
+    for i in 1..claude.len() {
+        let s = claude[i].clone()
+        let stop: u64 = 0
+        while stop < s.len() && !std.text.is_ascii_space(s.byte(stop)) { stop += 1 }
+        let at = stop
+        while at > 0 {
+            at -= 1
+            if s.byte(at) == '/' && at + 1 < stop && is_name(s.byte(at + 1)) {
+                let name = s[at + 1..name_end(s, at + 1)].clone()
+                sc.loaded(name)
+                break
+            }
+        }
+    }
+    let pi = text.split("<skill name=\"")
+    for i in 1..pi.len() {
+        let s = pi[i].clone()
+        let end = name_end(s, 0)
+        if end > 0 && std.text.matches_at(s, end, "\" location=") {
+            let name = s[0..end].clone()
+            sc.loaded(name)
+        }
+    }
+}
+
+/// Counts `Method:` and `Used:` lines; returns whether there was a `Method:` line.
+pub fn Scan.claim_lines(mut sc: Scan, text: str) -> bool {
+    if !text.contains("Method:") && !text.contains("Used:") { return false }
+    let b: [u8] = text
+    let method = false
+    let i: u64 = 0
+    let clean = true
+    while i < b.len() {
+        let is_method = std.text.matches_at(text, i, "Method:")
+        if clean && (is_method || std.text.matches_at(text, i, "Used:")) {
+            let at = i + (if is_method { 7 } else { 5 })
+            while at < b.len() && b[at] == '*' { at += 1 }
+            while at < b.len() && std.text.is_ascii_space(b[at]) { at += 1 }
+            let end = std.bytes.find_byte(b, at, b.len(), '\n')
+            if end > at {
+                if is_method {
+                    sc.row.method_lines += 1
+                    method = true
+                } else {
+                    sc.row.used_lines += 1
+                    let rest = text[at..end].trim()
+                    sc.used = first_chars(rest, 200)
+                }
+            }
+            i = end
+            continue
+        }
+        if b[i] == '\n' { clean = true } else if is_word(b[i]) { clean = false }
+        i += 1
+    }
+    method
+}
+
+/// Whether a line of a fenced block holds box or arrow art; a file-tree prefix does not count.
+fn is_art(line: str) -> bool {
+    let rest = line.trim_start()
+    let s = rest.clone()
+    while s.starts_with("│") { s = s["│".len()..s.len()].trim_start() }
+    if s.starts_with("├──") || s.starts_with("└──") { rest = s["├──".len()..s.len()].clone() }
+    for p in ["─", "│", "┌", "┐", "└", "┘", "├", "┤", "┬", "┴", "┼", "▶", "◀", "►", "◄", "▼", "▲", "→", "←", "↓", "↑", "->", "<-", "=>"] {
+        if rest.contains(p) { return true }
+    }
+    false
+}
+
+/// Fenced blocks in `text`, other than code, with three or more lines of box or arrow art.
+/// Follows `tools/skills/grade.blood`.
+pub fn text_diagrams(text: str) -> u64 {
+    // A ```markdown wrapper holds its own fences, so drop its opening line.
+    let s = ""
+    for line in text.split("\n") {
+        let bare = line.trim_end()
+        let tag = std.text.trim_matches(bare, "`")
+        let ticks = bare.len() - tag.len()
+        if ticks >= 3 && bare.starts_with("```") && (tag == "markdown" || tag == "md") { continue }
+        s.push(line)
+        s.push("\n")
+    }
+    let hits: u64 = 0
+    let i: u64 = 0
+    while std.text.find_sub_in(s, i, s.len(), "```") is .Some(at) {
+        let end = at + 3
+        while end < s.len() && is_word(s.byte(end)) { end += 1 }
+        if end >= s.len() || s.byte(end) != '\n' {
+            i = at + 1
+            continue
+        }
+        let .Some(close) = std.text.find_sub_in(s, end + 1, s.len(), "```") else { return hits }
+        i = close + 3
+        let lang = std.text.ascii_lower_str(s[at + 3..end].clone())
+        if one_of(lang, ["python", "py", "ts", "tsx", "js", "javascript", "bash", "sh", "zsh", "json", "sql", "diff", "rust", "go", "yaml", "toml", "viz"]) { continue }
+        let art: u64 = 0
+        for line in s[end + 1..close].lines() {
+            if is_art(line) { art += 1 }
+        }
+        if art >= 3 { hits += 1 }
+    }
+    hits
+}
+
+/// Skills, playbooks and principles named on the last `Used:` line that were never read.
+pub fn unread_claims(row: Row, used: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if used.is_empty() { return out }
+    let parts = used.split("·")
+    for i in 0..parts.len() {
+        let part = parts[i].trim()
+        let halves = std.text.splitn(part, ":", 2)
+        let val = halves[halves.len() - 1].clone()
+        let key = if halves.len() == 2 { std.text.lower(halves[0].trim()) } else { "" }
+        // Anything but the first part needs a label; "steps 4/5" has none.
+        if halves.len() < 2 && i > 0 { continue }
+        let kind = if i == 0 || key == "skills" { "skill" } else if key.starts_with("playbook") { "playbook" } else if key.starts_with("principle") { "principle" } else { continue }
+        for raw in val.replace("+", ",").split(",") {
+            let name = std.text.trim_matches(std.text.trim_matches(std.text.trim_matches(raw.trim(), "`"), "*"), "`").trim()
+            if name.is_empty() || name == "—" || name == "-" { continue }
+            let low = std.text.lower(name)
+            if low == "direct" || low == "none" { continue }
+            let known = if kind == "skill" { row.skills.contains(name) } else if kind == "playbook" { row.playbooks.contains(name) } else { row.principles.contains(name) }
+            if !known { out.push("$kind:$name") }
+        }
+    }
+    out
+}
+
+/// Text a user typed, or nothing when the message carries tool results.
+fn typed_text(content: std.json.Cursor) -> str fails { std.json.Bad } {
+    if content.kind()? == .Str { return content.as_str()? }
+    let out: Vec<str> = []
+    if content.kind()? == .Array {
+        let it = content
+        while it.next_elem()? is .Some(b) {
+            if b.kind()? != .Object { continue }
+            let t = b.str_or("type", "")?
+            if t == "tool_result" { return "" }
+            if t == "text" { out.push(b.str_or("text", "")?) }
+        }
+    }
+    std.text.join(out, " ")
+}
+
+fn Scan.turn(mut sc: Scan, text: str) {
+    let t = text.trim()
+    if t.is_empty() { return }
+    for p in ["<task-notification", "This session is being continued", "<command-", "[SYSTEM NOTIFICATION", "<local-command", "Caveat:"] {
+        if t.starts_with(p) { return }
+    }
+    let key = first_chars(t, 300)
+    // T3 can resend a prompt; activity after the repeat belongs to no turn.
+    sc.open = !sc.prompts.contains(key)
+    if sc.open {
+        sc.prompts.push(key)
+        sc.row.turns.push(Turn {})
+    }
+}
+
+priv fn Scan.blocks(mut sc: Scan, content: std.json.Cursor, assistant: bool, in_turn: bool) fails { std.json.Bad } {
+    if content.kind()? != .Array { return }
+    let it = content
+    while it.next_elem()? is .Some(b) {
+        if b.kind()? != .Object { continue }
+        let t = b.str_or("type", "")?
+        if t == "tool_use" || t == "toolCall" {
+            let name = b.str_or("name", "")?
+            if one_of(name, ["TodoWrite", "TaskCreate", "TaskUpdate", "todo"]) { sc.row.todo_calls += 1 }
+            if one_of(name, ["Agent", "Task", "subagent_spawn", "delegate_task", "mcp__t3-code__t3_thread_launch", "mcp__t3-code__delegate_task"]) { sc.row.spawns += 1 }
+            if !assistant { continue }
+            if in_turn && sc.open && t == "tool_use" {
+                let last = sc.row.turns.len() - 1
+                sc.row.turns[last].work = true
+            }
+            let .Some(args) = b.opt_field(if t == "tool_use" { "input" } else { "arguments" })? else { continue }
+            if args.kind()? != .Object { continue }
+            if name == "Skill" {
+                let skill = args.str_or("skill", "")?
+                if !skill.is_empty() {
+                    let parts = skill.split(":")
+                    let short = parts[parts.len() - 1].clone()
+                    sc.loaded(short)
+                    continue
+                }
+            }
+            let raw = std.text.from_utf8_lossy(args.raw()?)
+            sc.paths(raw)
+        } else if t == "text" && assistant {
+            let text = b.str_or("text", "")?
+            let method = sc.claim_lines(text)
+            if in_turn {
+                if method && sc.open {
+                    let last = sc.row.turns.len() - 1
+                    sc.row.turns[last].header = true
+                }
+                if text.contains("```") { sc.row.text_diagrams += text_diagrams(text) }
+            }
+        }
+    }
+}
+
+fn Scan.entry(mut sc: Scan, line: [u8], claude: bool) fails { std.json.Bad } {
+    let e = std.json.Cursor.new(line)
+    if e.kind()? != .Object || e.bool_or("isSidechain", false)? { return }
+    let kind = e.str_or("type", "")?
+    if claude && kind == "attachment" {
+        if e.opt_field("attachment")? is .Some(a) {
+            if sc.open && a.kind()? == .Object && a.str_or("type", "")? == "hook_additional_context" {
+                let last = sc.row.turns.len() - 1
+                sc.row.turns[last].hook = true
+            }
+        }
+        return
+    }
+    // Copies of API requests repeat tool calls already logged as replies.
+    if kind == "api-request-blob" { return }
+    let .Some(msg) = e.opt_field("message")? else { return }
+    if msg.kind()? != .Object { return }
+    let role = msg.str_or("role", kind)?
+    let .Some(content) = msg.opt_field("content")? else { return }
+    if role == "user" {
+        let text = all_text(content)?
+        sc.loaded_text(text)
+    }
+    if claude && kind == "user" {
+        let text = typed_text(content)?
+        sc.turn(text)
+    }
+    sc.blocks(content, role == "assistant", claude)?
+}
+
+fn all_text(content: std.json.Cursor) -> str fails { std.json.Bad } {
+    if content.kind()? == .Str { return content.as_str()? }
+    let out: Vec<str> = []
+    if content.kind()? == .Array {
+        let it = content
+        while it.next_elem()? is .Some(b) {
+            if b.kind()? == .Object && b.str_or("type", "")? == "text" { out.push(b.str_or("text", "")?) }
+        }
+    }
+    std.text.join(out, "\n")
+}
+
+fn has(data: [u8], needle: str) -> bool {
+    std.bytes.find(data, 0, data.len(), needle) < data.len()
+}
+
+/// Audits one transcript.
+pub fn scan(data: [u8], host: str, path: str) -> Scan {
+    let claude = host == "claude"
+    let file = std.text.join(path.split("/").slice(path.split("/").len() - 1, path.split("/").len()), "")
+    let ids = file.replace(".jsonl", "").split("_")
+    let sc = Scan { row: Row { host: host.clone(), session: ids[ids.len() - 1].clone(), path: path.clone() } }
+    let at: u64 = 0
+    while at < data.len() {
+        let end = std.bytes.find_byte(data, at, data.len(), '\n')
+        if end > at {
+            sc.entry(data[at..end], claude) catch { std.json.Bad { .. } => { sc.bad_lines += 1 } }
+        }
+        at = end + 1
+    }
+    // Transcripts do not record the system prompt, so the mode counts as on when its text was
+    // loaded or quoted, or a `Method:` line appeared.
+    if sc.row.method_lines > 0 || has(data, "Powerball mode is ON") || has(data, "<powerball>") { sc.row.mode_on = true }
+    sc.row.old_router = has(data, "Activation is explicit and sticky")
+    sc.row.unread_claims = unread_claims(sc.row, sc.used)
+    move sc
+}
+
+fn read_one(line: str) -> Option<Scan> needs { std.sys.Fs, std.sys.Stdio } {
+    let parts = std.text.splitn(line, "\t", 2)
+    if parts.len() < 2 {
+        std.sys.Stdio.eprintln("expected host, tab, path: $line")
+        return .None
+    }
+    let host = parts[0].clone()
+    let path = parts[1].clone()
+    try {
+        let data = std.sys.Fs.read(path)?
+        let sc = scan(data, host, path)
+        sc.modified_ns = std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?.modified.ns
+        sc.row.mtime = sc.modified_ns / 1000000000
+        if sc.bad_lines > 0 { std.sys.Stdio.eprintln("skipped ${sc.bad_lines} unreadable lines in $path") }
+        .Some(move sc)
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("could not read $path")
+            .None
+        }
+    }
+}
+
+fn pad(s: str, width: u64) -> str {
+    let out = ""
+    std.text.push_pad_end(mut out, s, width, std.text.Char(' '))
+    out
+}
+
+fn num(n: u64, width: u64) -> str {
+    let out = ""
+    std.text.push_pad_start(mut out, "$n", width, std.text.Char(' '))
+    out
+}
+
+fn or_dash(v: Vec<str>) -> str { if v.is_empty() { "-" } else { std.text.join(v, ",") } }
+
+fn table(rows: Vec<Row>) -> str {
+    let out = "host   session    mode Meth Used todo spawn txtd  ${pad("read (skills | playbooks | principles)", 40)} claimed, unread\n"
+    let total = Row {}
+    let on: u64 = 0
+    let method: u64 = 0
+    let used: u64 = 0
+    let skills: u64 = 0
+    let playbooks: u64 = 0
+    let principles: u64 = 0
+    let todo: u64 = 0
+    let unread: u64 = 0
+    let drawn: u64 = 0
+    // Work turns and how many had a header: [with reminder, without].
+    let work: Vec<u64> = [0, 0]
+    let header: Vec<u64> = [0, 0]
+    for r in rows {
+        let read = first_chars("${or_dash(r.skills)} | ${or_dash(r.playbooks)} | ${r.principles.len()}", 40)
+        out.push("${pad(r.host, 6)} ${pad(first_chars(r.session, 10), 10)} ${pad(if r.mode_on { "on" } else { "-" }, 4)} ${num(r.method_lines, 4)} ${num(r.used_lines, 4)} ${num(r.todo_calls, 4)} ${num(r.spawns, 5)} ${num(r.text_diagrams, 4)}  ${pad(read, 40)} ${std.text.join(r.unread_claims, ",")}\n")
+        total.text_diagrams += r.text_diagrams
+        if r.text_diagrams > 0 { drawn += 1 }
+        if !r.mode_on { continue }
+        on += 1
+        if r.method_lines > 0 { method += 1 }
+        if r.used_lines > 0 { used += 1 }
+        if !r.skills.is_empty() { skills += 1 }
+        if !r.playbooks.is_empty() { playbooks += 1 }
+        if !r.principles.is_empty() { principles += 1 }
+        if r.todo_calls > 0 { todo += 1 }
+        if !r.unread_claims.is_empty() { unread += 1 }
+        if r.old_router { continue }
+        for t in r.turns {
+            if !t.work { continue }
+            let k: u64 = if t.hook { 0 } else { 1 }
+            work[k] += 1
+            if t.header { header[k] += 1 }
+        }
+    }
+    out.push("\nsessions ${rows.len()}, mode on $on\n")
+    out.push("with mode on: Method line $method/$on · Used line $used/$on · read a skill $skills/$on · read a playbook $playbooks/$on · read a principle $principles/$on · used todo $todo/$on · claimed-unread $unread/$on\n")
+    out.push("text diagrams (box/arrow art in a fenced block; viz belongs in T3): ${total.text_diagrams} in $drawn/${rows.len()} sessions\n")
+    out.push("work turns with reminder: header ${header[0]}/${work[0]}\nwork turns without reminder: header ${header[1]}/${work[1]}\n")
+    out
+}
+
+/// Reads transcript paths from stdin and prints the audit, oldest session first.
+pub fn main() fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let paths: Vec<str> = []
+        for p in std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?.lines() {
+            if !p.is_empty() { paths.push(p.clone()) }
+        }
+        let scans: Vec<Scan> = []
+        for s in std.tasks.par_map_dynamic(paths, 1, read_one) {
+            if s is .Some(sc) { scans.push(sc.clone()) }
+        }
+        scans.sort_by { a, b => a.modified_ns.cmp(b.modified_ns) }
+        // A T3 fork repeats its parent's opening prompt; keep the oldest of each family.
+        let firsts: Set<str> = Set.new()
+        let rows: Vec<Row> = []
+        for sc in scans {
+            if !sc.prompts.is_empty() && !firsts.insert(sc.prompts[0].clone()) { continue }
+            rows.push(sc.row.clone())
+        }
+        if args.contains("--json") {
+            std.sys.Stdio.write_out(std.json.format_pretty(std.json.encode(rows))?)?
+            std.sys.Stdio.write_out("\n")?
+        } else {
+            std.sys.Stdio.write_out(table(rows))?
+        }
+    }
+}

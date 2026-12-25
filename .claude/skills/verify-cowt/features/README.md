@@ -6,6 +6,8 @@ Baseline: every recipe runs inside `scripts/proof.sh`, with scratch HOME and git
 | --- | --- | --- | --- |
 | [Seed on any worktree add](seed.md) | SEED-1..8, REAL-1..2 | `git worktree add` from any tool clones node_modules and configured paths, then runs postcreate | built |
 | [Cargo target seeding](cargo.md) | CARGO-1..8, REAL-3 | `target/` beside each `Cargo.lock` is cloned; opt-out; busy builds waited for or routed around; edited crates and absolute build-script paths rebuild against the worktree | built |
+| [Python environments](python.md) | PYTHON-1..9 | `.venv` is cloned and every path in it that named the donor is repaired | built |
+| [Safety and missing Blood](safety.md) | SAFE-1..2, FALLBACK-1..2 | only ignored paths, no leftovers, and git still works where cowt cannot be built | built |
 | [Donor choice and drift](donor.md) | DONOR-1..4, DRIFT-1..3 | clone from the checkout with the same lockfile, freshest first; drift log and `hook.drift` | built |
 | [Linux btrfs and XFS](linux.md) | LINUX-1..8 | parallel reflink copy keeps every entry; `cowt subvol` converts in place; seeds snapshot a subvolume and prefer it as donor; removal without root | built |
 | [Create](create.md) | CREATE-1..5 | `cowt create` with `--name`, `--branch`, `--carry`; precreate gate | built |

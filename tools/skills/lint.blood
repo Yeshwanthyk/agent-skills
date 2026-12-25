@@ -1,0 +1,60 @@
+/// `skills eval lint`: checks that need no model. Structure, portable wording, descriptions, and
+/// whether every method the router lists is expected by some case.
+namespace skills_tool
+
+const DESCRIPTION_LIMIT: u64 = 200
+
+fn frontmatter(text: str, key: str) -> str {
+    if !text.starts_with("---\n") { return "" }
+    let out = ""
+    let rest = text[4..text.len()].clone()
+    for line in rest.split("\n") {
+        if line.starts_with("---") { break }
+        if cut(line, ":") is .Some(p) { if p.0.trim() == key { out = std.text.trim_matches(std.text.trim_matches(p.1.trim(), "\""), "'") } }
+    }
+    out
+}
+
+/// Names of the methods linked from the router's Triggers bullets.
+fn listed_methods(skills: str) -> Vec<str> needs { std.sys.Fs } fails { Stop } {
+    let out: Vec<str> = []
+    for f in section_files("$skills/$ROUTER/SKILL.md", "Triggers", true)? {
+        if f.ends_with("/SKILL.md") { add_new(mut out, leaf(dir_of(f))) } else if f.contains("/playbooks/") { add_new(mut out, stem(f)) }
+    }
+    out
+}
+
+/// Errors, then warnings.
+pub fn lint(skills: str) -> (Vec<str>, Vec<str>) needs { std.sys.Env, std.sys.Fs } fails { Stop } {
+    let errors: Vec<str> = []
+    let warnings: Vec<str> = []
+    if real(skills) == real("${repo()}/skills") {
+        let (found_errors, _) = check(repo())?
+        for e in found_errors { errors.push("check: $e") }
+    }
+    for name in skill_names(skills) {
+        let text = read("$skills/$name/SKILL.md")?
+        let declared = frontmatter(text, "name")
+        if declared != name { errors.push("$name: frontmatter name '$declared' != directory") }
+        let size = frontmatter(text, "description").char_count()
+        if size == 0 { errors.push("$name: missing description") } else if size > DESCRIPTION_LIMIT { warnings.push("$name: description $size chars (> $DESCRIPTION_LIMIT)") }
+    }
+    // Skills must work wherever they are installed and on any host.
+    let places = [
+        ("install path", regex(r"~/\.gitgud|\.gitgud/|/Users/[a-z]", Flags {})?),
+        ("host config path", regex(r"~/\.(claude|codex|pi)/", Flags {})?),
+        ("local-only tool", regex(r"\bJev\b|\bgitgud\b", Flags { i: true })?),
+    ]
+    for f in files_under(skills) {
+        if !f.ends_with(".md") { continue }
+        let n: u64 = 0
+        for line in read("$skills/$f")?.lines() {
+            n += 1
+            for (label, pattern) in places { if pattern.matches(line) { warnings.push("$f:$n: $label: ${first_chars(line.trim(), 100)}") } }
+        }
+    }
+    let covered: Vec<str> = []
+    for c in all_cases()? { for key in ["methods", "any_method"] { for m in words(field(c.expect, key)) { add_new(mut covered, m) } } }
+    for m in listed_methods(skills)? { if !covered.contains(m) { warnings.push("no case expects method '$m'") } }
+    (errors, warnings)
+}

@@ -1,0 +1,161 @@
+namespace recap_cli
+
+/// A repo the session worked in, as it is now.
+pub struct Repo {
+    pub root: str,
+    pub branch: str = "",
+    pub head: str = "",
+    pub upstream: str = "",
+    pub ahead: str = "",
+    pub behind: str = "",
+    pub changed: u64 = 0,
+    pub untracked: u64 = 0,
+    pub conflicts: u64 = 0,
+    /// Uncommitted files last written during the span.
+    pub touched: Vec<str> = [],
+    pub commits: Vec<str> = [],
+}
+
+fn output(program: str, move args: Vec<str>, seconds: u64) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = move args
+    cmd.stderr = .Null
+    cmd.timeout_ns = seconds * 1_000_000_000
+    let .Ok(r) = try std.sys.Process.run_status(cmd) else { return .None }
+    if r.status == (.Code { code: 0 }) { .Some(r.stdout.clone()) } else { .None }
+}
+
+fn git(dir: str, args: [str]) -> Option<str> needs { std.sys.Process } {
+    // `status` may otherwise take the index lock while the user commits.
+    let all: Vec<str> = ["--no-optional-locks", "-C", dir.clone()]
+    for a in args { all.push(a.clone()) }
+    output("git", move all, 8)
+}
+
+/// The repos around the given files and folders, at most three.
+pub fn roots(dirs: Vec<str>) -> Vec<str> needs { std.sys.Process } {
+    let seen: Vec<str> = []
+    let out: Vec<str> = []
+    for d in dirs {
+        // A folder inside a repo already found needs no question to git.
+        if seen.contains(d) || out.len() == 3 { continue }
+        seen.push(d.clone())
+        let root = (git(d, ["rev-parse", "--show-toplevel"]) ?? "").trim().clone()
+        note(mut out, root)
+    }
+    out
+}
+
+/// Reads `git status --porcelain=v2 --branch -z` and returns the paths that still exist.
+pub fn Repo.status(mut r: Repo, text: str) -> Vec<str> {
+    let paths: Vec<str> = []
+    let skip = false
+    for e in text.split("\0") {
+        if skip {
+            skip = false
+            continue
+        }
+        let w = std.text.splitn(e, " ", 3)
+        if w.len() < 2 { continue }
+        match w[0] {
+            "#" => {
+                let v = if w.len() == 3 { w[2].clone() } else { "" }
+                match w[1] {
+                    "branch.head" => { r.branch = v }
+                    "branch.oid" => { r.head = v[0..std.num.min(v.len(), 7)].clone() }
+                    "branch.upstream" => { r.upstream = v }
+                    "branch.ab" => {
+                        let n = v.split(" ")
+                        if n.len() == 2 {
+                            r.ahead = n[0].replace("+", "")
+                            r.behind = n[1].replace("-", "")
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "?" => {
+                r.untracked += 1
+                paths.push(e[2..e.len()].clone())
+            }
+            "u" => {
+                r.conflicts += 1
+                let f = std.text.splitn(e, " ", 11)
+                paths.push(f[f.len() - 1].clone())
+            }
+            _ => {
+                r.changed += 1
+                // A rename's old name follows as its own entry.
+                skip = w[0] == "2"
+                let f = std.text.splitn(e, " ", if skip { 10 } else { 9 })
+                if !w[1].contains("D") { paths.push(f[f.len() - 1].clone()) }
+            }
+        }
+    }
+    paths
+}
+
+/// Reads one repo's state and what changed in it since `since`, an RFC 3339 time.
+pub fn look(root: str, since: str) -> Repo needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let r = Repo { root: root.clone() }
+    let (status, log) = all {
+        git(root, ["status", "--porcelain=v2", "--branch", "-z"]) ?? ""
+        git(root, ["log", "--since=$since", "--format=%h %s", "-n", "30"]) ?? ""
+    }
+    let paths = r.status(status)
+    for c in log.lines() { r.commits.push(safe(c, 90)) }
+    let from = nanos(since)
+    for p in paths { if modified("$root/${std.text.trim_matches(p, "/")}") >= from { r.touched.push(p.clone()) } }
+    r
+}
+
+pub fn nanos(at: str) -> i64 {
+    try { std.time.parse_rfc3339(at)?.ns } catch { std.Malformed { .. } => 0 }
+}
+
+/// One line on a pull request, by link or by the branch checked out in `dir`.
+pub struct Ref { pub dir: str, pub link: str }
+
+pub fn pull_request(p: Ref) -> str needs { std.sys.Process } {
+    let args: Vec<str> = ["pr", "view"]
+    if p.link != "" { args.push(p.link.clone()) }
+    for a in ["--json", "number,title,state,isDraft,mergeable,reviewDecision,statusCheckRollup,url"] { args.push(a.clone()) }
+    let cmd = std.sys.command("gh")
+    cmd.args = move args
+    cmd.stderr = .Null
+    cmd.timeout_ns = 8_000_000_000
+    if p.dir != "" { cmd.cwd = p.dir.clone() }
+    let .Ok(r) = try std.sys.Process.run_status(cmd) else { return "" }
+    if r.status != (.Code { code: 0 }) { return "" }
+    try { pr_line(r.stdout)? } catch { std.json.Bad { .. } => "${p.link} could not be read from GitHub's answer" }
+}
+
+pub fn pr_line(json: str) -> str fails { std.json.Bad } {
+    let v = std.json.Cursor.new(std.bytes.of_str(json))
+    let good: u64 = 0
+    let waiting: u64 = 0
+    let bad: Vec<str> = []
+    if v.opt_field("statusCheckRollup")? is .Some(list) {
+        if list.kind()? == .Array {
+            let it = list
+            while it.next_elem()? is .Some(c) {
+                // A check run has a conclusion; a commit status has only a state.
+                let end = c.str_or("conclusion", c.str_or("state", "")?)?
+                match end {
+                    "SUCCESS" | "NEUTRAL" | "SKIPPED" => { good += 1 }
+                    "" | "PENDING" | "EXPECTED" => { waiting += 1 }
+                    _ => bad.push(c.str_or("name", c.str_or("context", "check")?)?)
+                }
+            }
+        }
+    }
+    let state = if v.bool_or("isDraft", false)? { "DRAFT" } else { v.str_or("state", "")? }
+    let out = "${v.str_or("url", "")?} $state “${safe(v.str_or("title", "")?, 80)}”"
+    if state == "MERGED" || state == "CLOSED" { return out }
+    if good + waiting + bad.len() == 0 { out.push(" · no checks") } else { out.push(" · checks: $good ok, $waiting waiting, ${bad.len()} failed") }
+    if !bad.is_empty() { out.push(" (${clip(std.text.join(bad, ", "), 120)})") }
+    let review = v.str_or("reviewDecision", "")?
+    if review != "" { out.push(" · review ${std.text.lower(review)}") }
+    if v.str_or("mergeable", "")? == "CONFLICTING" { out.push(" · CONFLICTS") }
+    out
+}

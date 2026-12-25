@@ -3,17 +3,17 @@
 Two tabs try to redeem the same gift card. The buggy model reads the balance and awards credit in separate steps.
 
 ```sh
-python3 ../../../scripts/tla_chart.py run GiftCard.tla --require-rule NoDoubleCredit --viz chart.viz --fix GiftCardFixed.cfg
+../../../scripts/tla-chart run GiftCard.tla --require-rule NoDoubleCredit --viz chart.viz --fix GiftCardFixed.cfg
 ```
 
 Both tabs press before either receives an answer. The second answer breaks `NoDoubleCredit`. The fix checks the current card while awarding credit. In `chart.checked.viz`, `redeem` and `reuse` work and `twotabs` is fixed. The model omits network failures, so `checking -> offline` and the `dropped` story remain uncovered.
 
 ## Unified Spock + EveryState pipeline
 
-Run from this directory. Omit `--spock-prove any_tabs` if Z3 is unavailable and report only the finite check.
+Run from this directory. The proof uses Z3 when it is installed and Spock's built-in solver otherwise.
 
 ```sh
-python3 ../../../scripts/tla_chart.py pipeline GiftCard.tla \
+../../../scripts/tla-chart pipeline GiftCard.tla \
   --spock GiftCard.spock --spock-model buggy --spock-fix fixed --spock-prove any_tabs \
   --require-rule NoDoubleCredit --viz chart.viz --fix GiftCardFixed.cfg \
   --fields credits \
@@ -26,7 +26,7 @@ python3 ../../../scripts/tla_chart.py pipeline GiftCard.tla \
 ## Check the Spock verdict
 
 ```sh
-sp=$(python3 ../../../scripts/tla_chart.py engine --spock)
+sp=$(../../../scripts/tla-chart engine --spock)
 "$sp" check GiftCard.spock --model buggy                  # exit 0, expected violation
 "$sp" check GiftCard.spock --model buggy --ignore-expect  # exit 12, actual violation
 "$sp" check GiftCard.spock --model fixed --ignore-expect  # exit 0, invariant holds
@@ -39,7 +39,7 @@ The fixed model rejects the double-credit log at line 5 and accepts the single-c
 Run the standalone bridge command from this directory to export Spock's shortest counterexample, convert it to EveryState JSONL, and replay it against both TLA+ configs (pass `-o trace.jsonl` to keep the converted file):
 
 ```sh
-python3 ../../../scripts/tla_chart.py bridge GiftCard.spock GiftCard.tla \
+../../../scripts/tla-chart bridge GiftCard.spock GiftCard.tla \
   --model buggy --fix GiftCardFixed.cfg --fields credits
 ```
 

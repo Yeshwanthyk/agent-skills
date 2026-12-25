@@ -6,7 +6,7 @@ disable-model-invocation: true
 
 # Benchmark checklist
 
-Use before you report or act on a performance number: a before/after, a regression claim, a hillclimb harness, or a library or configuration choice. The [explain-the-number principle](../yesh-router/references/principles/explain-the-number.md) says why. Answer each question with evidence from a run, not a guess from reading code.
+Use before you report or act on a performance number: a before/after, a regression claim, a hillclimb harness, or a library or configuration choice. A run that went wrong still prints a plausible number. Answer each question with evidence from a run, not a guess from reading code.
 
 For a quick ballpark the user asked for, one run is enough. Still check questions 4 and 7 and say it is one run. Skip the rest unless that run looks wrong. A choice between options is never a ballpark.
 
@@ -33,10 +33,4 @@ For a quick ballpark the user asked for, one run is enough. Still check question
 - Call it inconclusive when you claim a difference but cannot name the limiter, a side ran untuned, or questions 4 and 7 went unchecked. Name the gap.
 - Keep a PR body to one primary number. Put runs, range, and limiter evidence in a linked artifact or notes file.
 
-## Where it fits
-
-The [perf-issue](../yesh-router/playbooks/perf-issue.md) playbook finds and fixes slowness; this skill vets its baseline and every later number. The [hillclimb](../yesh-router/playbooks/hillclimb.md) playbook loops on one metric; this skill vets its harness before it is frozen.
-
-## Completion
-
-Done when the claim has a verdict, a number with unit, run count, range, and named limiter, and every question either answered with run evidence or named as the gap that makes the verdict inconclusive.
+To find and fix slowness, use [hillclimb](../yesh-router/playbooks/hillclimb.md).

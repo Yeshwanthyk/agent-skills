@@ -5,11 +5,11 @@ description: Verify the cowt CLI (skills/yesh-router/bin/cowt), the copy-on-writ
 
 # Verify cowt
 
-The surface is the `cowt` CLI and the `post-checkout` trigger it installs, so any tool's `git worktree add` (T3 Code, Claude Code, an agent) gets seeded. The tool and its docs are `skills/yesh-router/bin/cowt` and `skills/yesh-router/references/cowt.md`.
+The surface is the `cowt` CLI and the `post-checkout` trigger it installs, so any tool's `git worktree add` (T3 Code, Claude Code, an agent) gets seeded. The launcher is `skills/yesh-router/bin/cowt`, its Blood source is `skills/yesh-router/cowt/`, and its docs are `skills/yesh-router/references/cowt.md`.
 
 ## Launch
 
-Nothing stays running. Each proof run creates `${TMPDIR}verify-cowt-XXXXXX/`, builds scratch repos under `scratch/` inside it, and points `HOME`, `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_NOSYSTEM` and `SHELL=/bin/sh` at scratch state. Because the scratch HOME has no `~/.local/bin/cowt`, the trigger block calls the cowt under test, not the installed one. Prerequisites: macOS on APFS (or Linux with reflinks), git with `--path-format`, and `/usr/bin/python3`.
+Nothing stays running. Each proof run creates `${TMPDIR}verify-cowt-XXXXXX/`, builds scratch repos under `scratch/` inside it, and points `HOME`, `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_NOSYSTEM` and `SHELL=/bin/sh` at scratch state. Because the scratch HOME has no `~/.local/bin/cowt`, the trigger block calls the cowt under test, not the installed one. Prerequisites: macOS on APFS (or Linux with reflinks), git with `--path-format`, and Blood.
 
 ## Doctor
 
@@ -17,7 +17,7 @@ Nothing stays running. Each proof run creates `${TMPDIR}verify-cowt-XXXXXX/`, bu
 .claude/skills/verify-cowt/scripts/doctor.sh [--bin PATH]
 ```
 
-Read-only. It FAILs on a cowt that isn't executable or doesn't parse (`sh -n`), a git without `--path-format`, a non-APFS volume, python3 unable to call clonefile, or less than 5 GB free. It warns, without blocking, on shellcheck warnings, a `~/.local/bin/cowt` that points somewhere else, and old `verify-cowt-*` dirs. Stop on any `FAIL`.
+Read-only. It FAILs on a cowt that isn't executable or doesn't parse (`sh -n`), a git without `--path-format`, a non-APFS volume, a cowt that Blood cannot build, or less than 5 GB free. It warns, without blocking, on shellcheck warnings, a `~/.local/bin/cowt` that points somewhere else, and old `verify-cowt-*` dirs. Stop on any `FAIL`.
 
 ## Drive
 

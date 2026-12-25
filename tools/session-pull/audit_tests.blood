@@ -1,0 +1,42 @@
+namespace session_pull.audit.tests
+
+fn scan(lines: Vec<str>) -> session_pull.audit.Scan {
+    session_pull.audit.scan(std.text.join(lines, "\n"), "claude", "/p/abc.jsonl")
+}
+
+test "paths name skills, playbooks and principles, but only router ones" {
+    let sc = session_pull.audit.Scan { row: session_pull.audit.Row {} }
+    sc.paths("{\"command\":\"cat ~/.claude/skills/how/SKILL.md /s/yesh-router/playbooks/ship.md yesh-router/references/principles/simplicity.md /s/how/playbooks/no.md\"}")
+    assert sc.row.skills == ["how"]
+    assert sc.row.playbooks == ["ship"]
+    assert sc.row.principles == ["simplicity"]
+}
+
+test "claim lines need a line start and keep the last Used" {
+    let sc = session_pull.audit.Scan { row: session_pull.audit.Row {} }
+    assert sc.claim_lines("**Method:** plan\n> Used: how + plan · playbook: ship")
+    assert !sc.claim_lines("the Method: line")
+    assert sc.row.method_lines == 1
+    assert sc.used == "how + plan · playbook: ship"
+    sc.row.skills = ["how"]
+    assert session_pull.audit.unread_claims(sc.row, sc.used) == ["skill:plan", "playbook:ship"]
+}
+
+test "diagrams are fenced art, not code or file trees" {
+    assert session_pull.audit.text_diagrams("```\na -> b\nb -> c\nc -> d\n```") == 1
+    assert session_pull.audit.text_diagrams("```ts\na => b\nb => c\nc => d\n```") == 0
+    assert session_pull.audit.text_diagrams("```\n├── a\n├── b\n└── c\n```") == 0
+}
+
+test "turns skip notifications, repeats and logged API copies" {
+    let user = "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"fix it\"}}"
+    let work = "{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"name\":\"Agent\",\"input\":{}}]}"
+    let sc = scan([user.clone(), "{\"type\":\"api-request-blob\",\"message\":$work}", "{\"type\":\"user\",\"message\":{\"content\":\"<task-notification>\"}}"])
+    assert sc.row.turns.len() == 1
+    assert !sc.row.turns[0].work
+    assert sc.row.spawns == 0
+    let two = scan([user.clone(), "{\"type\":\"assistant\",\"message\":$work}", user])
+    assert two.row.turns.len() == 1
+    assert two.row.turns[0].work
+    assert two.row.spawns == 1
+}

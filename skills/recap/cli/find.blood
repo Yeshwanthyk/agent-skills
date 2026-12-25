@@ -1,0 +1,75 @@
+namespace recap_cli
+
+const IDS: [str; 3] = ["CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID", "PI_SESSION_ID"]
+const STORES: [str; 4] = [".claude/projects", ".codex/sessions", ".codex/archived_sessions", ".pi/agent/sessions"]
+
+fn list(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => [] }
+}
+
+/// Whether a log's file name is for session `id`; an ID may be cut short.
+pub fn is_log_of(name: str, id: str) -> bool {
+    if !(name.ends_with(".jsonl") || name.ends_with(".jsonl.zst")) || id.len() < 6 { return false }
+    // Claude names the file by ID; Codex and pi put a date first; a subagent's file starts with `agent-`.
+    name.starts_with(id) || name.contains("-$id") || name.contains("_$id")
+}
+
+fn walk(dir: str, id: str, depth: u64, mut found: Vec<str>) needs { std.sys.Fs } {
+    for e in list(dir) {
+        let path = "$dir/${e.name}"
+        if e.kind == .Dir {
+            if depth > 0 { walk(path, id, depth - 1, mut found) }
+        } else if is_log_of(e.name, id) { found.push(path) }
+    }
+}
+
+/// The logs of session `id` in every host's store.
+fn logs_of(id: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let found: Vec<str> = []
+    // Codex files sessions by year, month and day; Claude keeps subagents two folders under a session's project.
+    for s in STORES { walk("$home/$s", id, 3, mut found) }
+    found
+}
+
+fn modified(path: str) -> i64 needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.modified.ns } catch { std.sys.IoError { .. } => 0 }
+}
+
+fn newest(paths: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    let best: Option<str> = .None
+    let at: i64 = -1
+    for p in paths {
+        let t = modified(p)
+        if t > at {
+            at = t
+            best = .Some(p.clone())
+        }
+    }
+    best
+}
+
+/// Where a session is kept: a log file, or OpenCode's database.
+pub enum Place { File { path: str }, OpenCode { id: str } }
+
+fn file(path: Option<str>) -> Option<Place> {
+    if path is .Some(p) { .Some(.File { path: p.clone() }) } else { .None }
+}
+
+/// The session a user named by path or ID, or the one this shell belongs to.
+pub fn find(named: str) -> Option<Place> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if named.ends_with(".jsonl") || named.ends_with(".zst") { return .Some(.File { path: named.clone() }) }
+    if held(named) is .Some(h) { return .Some(.OpenCode { id: h.id.clone() }) }
+    if named != "" { return file(newest(logs_of(named))) }
+    let found: Vec<str> = []
+    // One host started from another inherits its ID too, so the log written last is the one in use.
+    for name in IDS {
+        let id = std.sys.Env.var(name) ?? ""
+        if id != "" { for p in logs_of(id) { found.push(p.clone()) } }
+    }
+    let log = newest(found)
+    if held(std.sys.Env.var("OPENCODE_SESSION_ID") ?? "") is .Some(h) {
+        if h.ns > (if log is .Some(p) { modified(p) } else { 0 }) { return .Some(.OpenCode { id: h.id.clone() }) }
+    }
+    file(log)
+}

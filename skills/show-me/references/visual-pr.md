@@ -15,7 +15,7 @@ Proceed when the PR's identity, comparison, purpose, and changed responsibilitie
 The complete base-to-head diff is authoritative. Use the smallest visual that answers the review question, but do not let a condensed view replace source inspection:
 
 - For a small, low-noise PR, a focused source diff may be the visual. Still inspect the complete diff and state any intentionally omitted paths or hunks.
-- For a substantial or noisy PR, combine a structural outline (file tree, responsibility view, or call/flow view) with a reading from [meat-review](../../meat-review/SKILL.md) of the PR's `base...head`: you choose the ranges and folds, and its script draws them from git. Keep the reading JSON and the rendered page as review evidence.
+- For a substantial or noisy PR, combine a structural outline (file tree, responsibility view, or call/flow view) with a reading from [meat-review](../../meat-review/SKILL.md) of the PR's `base...head`: you choose the ranges and folds, and its tool draws them from git. Keep the reading JSON and its page as review evidence.
 - A reading is an aid, never the source of truth: it hides imports and folds detail. Inspect the complete diff explicitly for meaningful import/dependency, authentication/authorization, secrets, or other security changes, and show those changes in the structural or source view even when the reading omits them.
 - Mark every material omission: omitted files or hunks, unavailable commands/provider, denied data sharing, and any unverified explanation. The reviewer should be able to distinguish “not shown” from “not changed.”
 
@@ -25,7 +25,7 @@ Keep the complete reading as a separate review artifact. In the PR body, select 
 
 For each excerpt, put a behavior-focused heading, a linked file/symbol at the compared revision, and one sentence explaining what the reviewer should notice above the code. Use `diff` for meaningful old/new comparisons and a language-tagged block for entirely new code. Omit Git transport metadata (`diff --git`, `index`, `---`, `+++`, and `@@`) from these explicitly labeled excerpts; file links provide navigation. Move CLI summaries and retention counts out of code blocks and into the artifact description, not the main explanation.
 
-Render each excerpt with `meat_review.py render --md --only <range id>` and preserve its source lines and `⋯` fold markers. Separate noncontiguous excerpts rather than silently stitching them together; label them as selected, abridged evidence and link to the full comparison. Choose excerpts whose important expressions fit GitHub's normal content width. If a long line is essential, link to it and explain it with separately labeled pseudocode rather than rewriting source and presenting it as an exact excerpt.
+Render each excerpt with `<meat-review>/scripts/meat-review show READING.json --ref base...head --only <range id>` and preserve its source lines and `⋯` fold markers. Separate noncontiguous excerpts rather than silently stitching them together; label them as selected, abridged evidence and link to the full comparison. Choose excerpts whose important expressions fit GitHub's normal content width. If a long line is essential, link to it and explain it with separately labeled pseudocode rather than rewriting source and presenting it as an exact excerpt.
 
 Avoid repeating the structural outline in code form unless the excerpt adds a concrete implementation decision. Link the complete reading diff only when an accessible artifact exists; otherwise report its local path as local, not as a reviewer-accessible link. Recompute after the compared commits change, and verify retained excerpts against that exact full diff.
 
@@ -78,13 +78,13 @@ Images sit beside the text views and never replace them. Pick them by what the P
 
 | The PR changes | Image | Built with |
 |---|---|---|
-| Tables or fields | schema-diff card, then a data-model graph | `pr_cards.py schema`; `== graph` with `view: states` |
-| A type, payload, or config shape | type card, JSON example from the real factory or fixture, flow card from field to the column or call that uses it | `pr_cards.py card` |
-| An API endpoint | request and response card from a real test fixture; a `view: seq` when it calls other services | `pr_cards.py card`; `== graph` |
+| Tables or fields | schema-diff card, then a data-model graph | `pr-cards schema`; `== graph` with `view: states` |
+| A type, payload, or config shape | type card, JSON example from the real factory or fixture, flow card from field to the column or call that uses it | `pr-cards card` |
+| An API endpoint | request and response card from a real test fixture; a `view: seq` when it calls other services | `pr-cards card`; `== graph` |
 | Decision logic | decision tree | `== graph` with `view: states` |
 | How work moves between components or queues | flow, or sequence when the order and waits are the point | `== graph` with `view: flow` or `view: seq` |
 | A status field or job lifecycle | state machine | `== graph` with `view: states` |
-| A call tree (refactor, extracted function) | call diff | `viz.py calldiff <base> HEAD`, then `== diff` |
+| A call tree (refactor, extracted function) | call diff | `viz calldiff <base> HEAD`, then `== diff` |
 | Latency | where the time goes, old run under new | `== gantt` with `was`; `== hist` with `was:` for the tail |
 | Concurrency, a race, or locking | overlap of the workers; who waits on whom | `== timing`; `== waits` |
 | Retry or backoff policy | attempts over time to the give-up point | `== retries` |
@@ -105,9 +105,9 @@ Every image follows these rules. The build scripts below enforce the ones marked
 
 Build each image into the task-artifact folder, then look at every PNG before using it:
 
-- **Schema diff:** `python3 <show-me>/scripts/pr_cards.py schema schema.json -o schema-diff.png`. The script's docstring shows the `schema.json` format: per table, `base` and `head` fields, a `null` side for a new or deleted table, and optional `notes`.
-- **Type card, JSON example, flow card:** write an HTML fragment with the classes in `pr-cards.css` (`.card .t .l .i1 .ty .tag` for a type tree, `table.flow` for field-to-column rows), then run `python3 <show-me>/scripts/pr_cards.py card type.html -o type.png`.
-- **Every viz image:** write one section (a `== graph`, `== diff`, or chart) to a `.viz` file, then run `python3 <viz>/scripts/viz.py png <name>.viz -o <name>.png`. It drops any title, sets the paper theme, and crops to the drawing. Every number on a chart comes from a trace, log, query, or the code, like any other fact. For a data-model graph, use `view: states` (labelled edges, no hop numbers) and `# note` lines on boxes. For a decision tree, give each branch its own result box and keep labels to yes or no.
+- **Schema diff:** `<show-me>/scripts/pr-cards schema schema.json -o schema-diff.png`. `pr-cards --help` shows the `schema.json` format: per table, `base` and `head` fields, a `null` side for a new or deleted table, and optional `notes`.
+- **Type card, JSON example, flow card:** write an HTML fragment with the classes in `pr-cards.css` (`.card .t .l .i1 .ty .tag` for a type tree, `table.flow` for field-to-column rows), then run `<show-me>/scripts/pr-cards card type.html -o type.png`.
+- **Every viz image:** write one section (a `== graph`, `== diff`, or chart) to a `.viz` file, then run `<viz>/scripts/viz png <name>.viz -o <name>.png`. It drops any title, sets the paper theme, and crops to the drawing. Every number on a chart comes from a trace, log, query, or the code, like any other fact. For a data-model graph, use `view: states` (labelled edges, no hop numbers) and `# note` lines on boxes. For a decision tree, give each branch its own result box and keep labels to yes or no.
 
 `<show-me>` and `<viz>` are those skills' directories. Both scripts drive the local Chrome over its debugging port with Node 22 or later, and need no npm packages.
 

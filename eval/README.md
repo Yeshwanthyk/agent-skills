@@ -1,34 +1,34 @@
-# skilleval
+# Skill evals
 
 Checks whether agents actually pick and follow the right skills in this
 collection. It runs real harnesses headlessly against a small fixture repo and
 grades what they did.
 
-This is a local tool. It lives outside `skills/`, so it is never installed with
+The tool is `scripts/skills eval`, written in Blood in `tools/skills/`. It lives outside `skills/`, so it is never installed with
 the skills. The skills do not depend on it.
 
 ## Run
 
-From `eval/`, with Python 3.11+ and the harness CLI on `PATH`:
+With [Blood](https://github.com/anomalyco/blood) (the first run compiles the tool) and the harness CLI on `PATH`:
 
 ```bash
-python3 -m skilleval lint
+scripts/skills eval lint
 ```
 
 ```bash
-python3 -m skilleval run --tier route
+scripts/skills eval run --tier route
 ```
 
 ```bash
-python3 -m skilleval run --harness pi --file routing
+scripts/skills eval run --harness pi --file routing
 ```
 
 ```bash
-python3 -m skilleval report
+scripts/skills eval report
 ```
 
 ```bash
-python3 -m skilleval compare <base-run> <head-run>
+scripts/skills eval compare <base-run> <head-run>
 ```
 
 | Command | What it does |
@@ -38,13 +38,15 @@ python3 -m skilleval compare <base-run> <head-run>
 | `report` | Summarizes a run, the latest by default. Trials that died on an account limit or outage show as `INFRA`, are left out of the totals, and are listed with a ready `--only` rerun. |
 | `compare` | Lists cases that flipped between two runs. |
 | `regrade` | Re-grades a saved run with the current parsers, checks, and case expectations. It makes no model calls, so use it after editing a grader or an `expect`. |
+| `view` | Writes one HTML page of runs. |
+| `new` | Lists cases added or changed since a base ref, and changed skills that none of them covers. |
 | `list` | Lists the cases. |
 
 Useful `run` flags:
 
 | Flag | Effect |
 | --- | --- |
-| `--harness claude\|pi` | The default is `claude` with `claude-opus-5-5`. For pi, the default is pi's own default model. |
+| `--harness claude\|pi` | The default is `claude` with `claude-opus-5-6`. For pi, the default is pi's own default model. |
 | `--model`, `--effort` | Passed through to the harness: `--effort` for Claude, `--thinking` for pi. |
 | `--activation plain\|router\|preload\|minimal\|native` | Use the original catalog, explicitly request the router, preload its full text, supply one pointer with manual-only skills, or hide just the router from discovery. |
 | `--skills PATH` | Tests another skills directory, for example an installed copy, to check drift. |
@@ -115,8 +117,7 @@ A method is a skill or a router playbook. The expectations below apply to both.
 | `max_skill_files = N` | At most N skill files were read. This is a cost and overhead check. |
 | `no_text_diagram = true` | No assistant message drew box or arrow art in a fenced non-code block. A diagram belongs in viz; T3 Code and GitHub render text art as plain text. File trees don't count. |
 
-To add a check, write one function in `skilleval/grade.py` and register it in
-`CHECKS`. To add a fixture, add `fixtures/<name>/setup.sh` that builds a repo in
+To add a check, add its key and its check in `tools/skills/grade.blood`. To add a fixture, add `fixtures/<name>/setup.sh` that builds a repo in
 `$1`, then set `fixture = "<name>"` on the case.
 
 Skill use is detected from what the agent did, in any harness:

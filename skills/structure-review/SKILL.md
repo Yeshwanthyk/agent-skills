@@ -6,30 +6,19 @@ disable-model-invocation: true
 
 # Structure review
 
-Assess whether the structure supports the intended behavior without unnecessary coordination or complexity. A review request produces findings. Apply corrections only when implementation is also requested; to restructure a whole area, use [untangle](../untangle/SKILL.md).
+Judge whether the structure supports the intended behavior without unnecessary coordination. A review produces findings; correct them only when asked. To restructure a whole area, use [untangle](../untangle/SKILL.md).
 
-Trace enough of the production path and its checks to understand the affected boundary. Inspect failures or adjacent paths when they can change the conclusion.
+Trace enough of the production path and its checks to understand the affected boundary. Use the principle that fits a real choice in the change: [simplicity](../yesh-router/references/principles/simplicity.md), [boundary discipline](../yesh-router/references/principles/boundary-discipline.md), [state ownership](../yesh-router/references/principles/state-ownership.md) or [prove it works](../yesh-router/references/principles/prove-it-works.md). When behavior spans nested callbacks, observers, handlers or continuations, assess the [callback family](callback-families.md) together before judging its functions.
 
-Give **correctness** and **maintainability** separate verdicts. For each, state findings or “no findings in the inspected scope,” with its evidence and limits. Passing tests supports the exercised behavior; it does not establish a simple design. A maintenance finding needs a concrete change scenario or coordination cost, even when no runtime defect is known.
+## Report
 
-When behavior spans nested callbacks, observers, handlers, or continuations, read [callback families](callback-families.md) and assess the family together before judging its individual functions.
+Give **correctness** and **maintainability** separate verdicts, each with findings or "no findings in the inspected scope" and its limits. Passing tests support the exercised behavior, not the design.
 
-Use the relevant shared principles to examine a real design choice:
+Order findings by consequence. Each needs a code location, a concrete failure or a change scenario that costs coordination, the smallest useful correction and a check that would establish it. Separate observed problems from plausible risks, and name when to revisit a deferred one.
 
-- [Simplicity](../yesh-router/references/principles/simplicity.md): does a layer hide useful complexity or merely pass it on?
-- [Boundary discipline](../yesh-router/references/principles/boundary-discipline.md): what prevents invalid input or state at the boundary?
-- [Type-system discipline](../yesh-router/references/principles/type-system-discipline.md): do the types make invalid combinations unrepresentable?
-- [State ownership](../yesh-router/references/principles/state-ownership.md): who owns each value, transition, and cleanup?
-- [Recovery and idempotency](../yesh-router/references/principles/recovery-and-idempotency.md): what happens after interruption or repeated delivery?
-- [Prove it works](../yesh-router/references/principles/prove-it-works.md): what evidence supports the behavior claim?
+For tool evidence, record the command, scope, skipped detectors and blind spots. Give each warning a disposition: finding, justified retention or unresolved. Low per-function complexity can hide one family's burden across nested functions, and an empty state report is not an ownership proof.
 
-Read only the notes that help assess the change. Consider other quality concerns when the code and task make them relevant.
-
-Report findings in order of consequence. Each finding needs a code location, a concrete failure or maintenance cost, the smallest useful correction, and a check that would establish it. Distinguish observed problems from plausible risks. Name the condition for revisiting a deferred issue. A tool warning gets a disposition: actionable finding, justified retention, or unresolved investigation; a passing test alone cannot dismiss a maintenance warning.
-
-Keep tool evidence separate from reviewer judgment. Record the command, analyzed scope, omitted/skipped detectors and known blind spots. Low per-function complexity can split one family's burden across nested functions. An empty state report is not an ownership proof, and dead-code checks are not a general unreachable-code proof.
-
-Preserve boundaries that serve a real contract. Do not propose a rewrite, abstraction, or style change solely to satisfy a principle. No findings is a valid result; a review need not inventory every sound area.
+Keep boundaries that serve a real contract. No findings is a valid result.
 
 **Slop gate.** When the agent-inbox vault (`$AGENT_INBOX`, default `~/agent-inbox`) has `repos/<repo>/slop-gate.md` for this repository, run `harrow audit . --base <base>`, then follow that file's steps: it checks the diff against its own entries and the **Code** section of the vault's `mistakes.md`.
 

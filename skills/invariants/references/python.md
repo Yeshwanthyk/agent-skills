@@ -8,6 +8,38 @@ Use `RuleBasedStateMachine` for generated action sequences and invariants. Build
 
 Sources: [Hypothesis](https://hypothesis.readthedocs.io/en/latest/), [stateful testing](https://hypothesis.readthedocs.io/en/latest/stateful.html).
 
+## Races and state: `harrow verify`
+
+`harrow verify` explores every state of a small Python model, including orders across `await`, without running it. Module variables are the state, functions are the actions and `invariant_*` functions are the rules:
+
+```python
+used = False
+credits = 0
+reading = [False, False]
+
+def press(t: bool):
+    global reading
+    if not used and not reading[int(t)]:
+        reading[int(t)] = True
+
+def answer(t: bool):
+    global used, credits
+    if reading[int(t)]:
+        reading[int(t)] = False
+        used = True
+        credits = credits + 1
+
+def invariant_one_credit():
+    return credits <= 1
+```
+
+1. Confirm `harrow verify --help` works. Older releases, including 0.4.2, lack the command: build it from the Harrow repo with `cargo build --locked -p harrow-cli`.
+2. Name the file `*.tla.py` to import local production functions, so the check covers the real code.
+3. Run `harrow verify MODEL --frame` and confirm the state, actions and parameter values are the ones you meant.
+4. Run `harrow verify MODEL --format text`. Exit 0 means every reachable state passed, 1 is a violation with its trace, and 2 means unfinished.
+
+Annotate every action parameter or give its values in the TOML companion. Use the companion for deadlock, fairness and progress rules. `--export-tla DIR` hands the model to [EveryState](model-checkers.md). Harrow's `docs/verify.md` lists the supported Python.
+
 ## Fuzz: Atheris
 
 Use Atheris. Instrument target imports with `atheris.instrument_imports()` and functions where needed; follow the installed version's `Setup`/`Fuzz` interface. A target normally receives bytes and may use `FuzzedDataProvider` for structured arguments.

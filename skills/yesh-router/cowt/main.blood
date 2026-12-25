@@ -1,0 +1,367 @@
+/// cowt: copy-on-write git worktrees. Ideas from anomalyco/rift, kept as real git worktrees.
+namespace cowt_cli
+
+const USAGE: str = r#"usage: cowt <command> [options]
+
+  init [repo...]          seed every new worktree of these repos (default: current repo)
+  uninit [repo...]        remove the seeding trigger
+  create [options]        make a worktree, seed it, print its path
+      --name N            worktree directory and new branch name (default: wt-<time>)
+      --branch B          check out existing branch B, or create it
+      --from REF          start point (default: HEAD)
+      --into DIR          parent directory (default: ../.worktrees/<repo>)
+      --carry             bring uncommitted and untracked changes along
+      --no-hooks          skip precreate/postcreate hooks
+  seed [path] [--force]   seed an existing worktree (a no-op once seeded)
+  list                    worktrees of this repo, marked when seeded
+  remove [path] [-f] [--no-hooks]
+                          move a worktree to trash and prune it; -f allows uncommitted changes
+  gc                      delete trashed worktrees
+  status                  show trigger, config, and what a seed would clone
+  subvol [path]           Linux btrfs: turn this checkout's seeded directories into subvolumes,
+                          so seeds snapshot them (0.1s) instead of copying file by file; rerun
+                          after a tool deletes and recreates one (npm ci); nothing may write there meanwhile
+  shell-init zsh|bash     function that cds after create and remove
+
+config: .cowt at the repo root (git-config format, may be committed) and .git/cowt (local only)
+  [copy]
+      name = node_modules     # directory name, cloned wherever it appears (depth 4); default
+      path = .env             # path or glob relative to the root
+      cargo = false           # skip target/ beside each Cargo.lock (cloned by default)
+      python = false          # skip .venv and venv (cloned by default, paths inside repaired)
+      cargowait = 5           # seconds to wait for a running cargo build (default 5)
+  [hook]
+      precreate = pnpm run check
+      drift = pnpm install --frozen-lockfile   # when a lockfile matches no checkout
+      postcreate = pnpm install --frozen-lockfile --offline
+      preremove = docker compose -p "wt-$COWT_NAME" down -v
+      postremove = echo done
+hooks get COWT_SOURCE, COWT_DESTINATION, COWT_NAME, COWT_BRANCH (drift and postcreate also COWT_DRIFT);
+clones come from the checkout with the same lockfile (a btrfs subvolume, then the freshest first), and only
+where the new branch ignores them; hook output goes to stderr."#
+
+const SHELL_INIT: str = r#"cowt() {
+  case "${1:-}" in
+    create|remove)
+      local out
+      out=$(command cowt "$@") || { [ -n "$out" ] && printf '%s\n' "$out"; return 1; }
+      printf '%s\n' "$out"
+      [ -d "$out" ] && cd "$out"
+      ;;
+    *) command cowt "$@" ;;
+  esac
+}"#
+
+/// Prints one line on stdout.
+fn print(line: str) needs { std.sys.Stdio } {
+    let r = try std.sys.Stdio.write_out(std.bytes.of_str("$line\n"))
+    if r is .Err(_) { say("could not print $line") }
+}
+
+fn fatal(msg: str) fails { Stop } { fail Stop { msg: msg.clone() } }
+
+/// The repo around the current directory.
+fn here() -> Repo needs { std.tasks.Tasks, std.sys.Process } fails { Stop } {
+    let r = try open(".")
+    if move r is .Ok(repo) { move repo } else { fail Stop { msg: "not in a git repo" } }
+}
+
+/// Local time, as `date` prints it.
+fn now(format: str) -> str needs { std.sys.Clock } {
+    let t = try std.time.local(std.sys.Clock.wall())
+    if t is .Ok(d) { std.time.format_civil(d, format) } else { "${std.sys.Clock.wall().ns}" }
+}
+
+// --- create ---
+
+struct Create {
+    name: str = "",
+    branch: str = "",
+    from: str = "HEAD",
+    into: str = "",
+    carry: bool = false,
+    hooks: bool = true,
+}
+
+fn create_options(args: [str]) -> Create fails { Stop } {
+    let o = Create {}
+    let i = 0
+    while i < args.len() {
+        let a = args[i]
+        i += 1
+        if a == "--carry" { o.carry = true } else if a == "--no-hooks" { o.hooks = false } else {
+            if !one_of(a, ["--name", "--branch", "--from", "--into"]) { fatal("create: unknown option $a")? }
+            if i == args.len() || args[i] == "" { fatal("$a needs a value")? }
+            let v = args[i].clone()
+            i += 1
+            match a {
+                "--name" => { o.name = move v }
+                "--branch" => { o.branch = move v }
+                "--from" => { o.from = move v }
+                _ => { o.into = move v }
+            }
+        }
+    }
+    move o
+}
+
+fn is_name(s: str) -> bool {
+    s != "" && s != "." && s != ".." && std.bytes.of_str(s).all({ b => is_name_byte(b) })
+}
+
+fn create(args: [str]) needs { System } fails { Stop, std.sys.IoError } {
+    let o = create_options(args)?
+    let src = here()?
+    let main = src.main()
+    let asked = if o.name != "" { o.name.clone() } else if o.branch != "" { o.branch.clone() } else { "wt-${now("%m%d-%H%M%S")}" }
+    let name = asked.replace("/", "-")
+    if !is_name(name) { fatal("bad name: $name")? }
+    let branch = if o.branch == "" { name.clone() } else { o.branch.clone() }
+    let into = if o.into == "" { "${parent_of(main)}/.worktrees/${name_of(main)}" } else { std.path.join(std.sys.cwd()?, o.into) }
+    let dest = "$into/$name"
+    if present(dest) { fatal("exists: $dest")? }
+
+    let c = config(src)
+    if !o.hooks { c.hooks = false }
+    let before = try run_hooks("precreate", c, Event { main: main.clone(), tree: dest.clone(), branch: branch.clone() }, src.root)
+    if before is .Err(e) {
+        say(e.msg)
+        fatal("precreate failed; nothing created")?
+    }
+    let stash = if o.carry { (git(src.root, ["stash", "create"]) ?? "").trim().clone() } else { "" }
+    std.sys.Fs.make_dir_all(into)?
+    let add: Vec<str> = ["/usr/bin/env", "COWT_SKIP_HOOK=1", "git", "-c", "checkout.workers=4", "worktree", "add"]
+    let exists = git(src.root, ["show-ref", "--verify", "--quiet", "refs/heads/$branch"]) is .Some(_)
+    let rest: Vec<str> = if exists { [dest.clone(), branch.clone()] } else { ["-b", branch.clone(), dest.clone(), o.from.clone()] }
+    for a in rest { add.push(a.clone()) }
+    if !shown(src.root, add) { fatal("git worktree add failed")? }
+    if o.carry { carry(src.root, dest, stash) }
+
+    let made = open(dest)?
+    let done = try seed(made, c, false)
+    print(made.root)
+    if done is .Err(e) {
+        say(e.msg)
+        fatal("worktree kept at ${made.root}")?
+    }
+}
+
+/// Brings staged, unstaged and untracked changes along; the source checkout keeps its own.
+fn carry(src: str, dest: str, stash: str) needs { System } {
+    if stash != "" && !shown(dest, ["git", "stash", "apply", "--index", stash.clone()]) && !shown(dest, ["git", "stash", "apply", stash.clone()]) {
+        say("could not apply uncommitted changes; they are still in $src")
+    }
+    for f in (git(src, ["ls-files", "-z", "--others", "--exclude-standard"]) ?? "").split("\0") {
+        let rel = f.strip_suffix("/") ?? f
+        if rel == "" || present("$dest/$rel") { continue }
+        let made = try std.sys.Fs.make_dir_all(parent_of("$dest/$rel"))
+        if made is .Err(_) || !clone("$src/$rel", "$dest/$rel", true) { say("could not bring $rel; it is still in $src") }
+    }
+}
+
+// --- list and status ---
+
+/// A linked worktree's own git directory, read from its `.git` file; "" for the main checkout.
+fn linked_git_dir(tree: str) -> str needs { std.sys.Fs } {
+    let (key, dir) = cut(text_of("$tree/.git").trim(), ": ")
+    if key == "gitdir" { std.path.join(tree, dir) } else { "" }
+}
+
+fn list() needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop } {
+    for t in here()?.trees {
+        let mark = if present(stamp_of(linked_git_dir(t.path))) { " seeded" } else { "" }
+        print("${t.path}\t${if t.detached { "(detached)" } else { t.branch }}$mark")
+    }
+}
+
+fn status() needs { System } fails { Stop } {
+    let r = here()?
+    let main = r.main()
+    let file = trigger_file(main)
+    print("trigger:  ${if has_block(text_of(file)) { file } else { "none (run: cowt init)" }}")
+    for f in config_files(r) { print("config:   $f") }
+    print("clones:")
+    let c = config(r)
+    for i in items(main, [main.clone()], wanted(c)) {
+        print("  ${i.rel}${if is_subvolume("$main/${i.rel}") { " (subvolume)" } else { "" }}")
+    }
+    for phase in ["precreate", "drift", "postcreate", "preremove", "postremove"] {
+        for line in c.all("hook.$phase") { print("$phase: $line") }
+    }
+}
+
+// --- remove and gc ---
+
+fn registry(r: Repo) -> str { "${r.common}/cowt-trash" }
+
+fn remove(args: [str]) needs { System } fails { Stop, std.sys.IoError } {
+    let (target, force, hooks) = (".", false, true)
+    for a in args {
+        if a == "-f" || a == "--force" { force = true } else if a == "--no-hooks" { hooks = false } else if a.starts_with("-") { fatal("remove: unknown option $a")? } else { target = a.clone() }
+    }
+    let r = open(target)?
+    let (tree, main) = (r.root.clone(), r.main())
+    if !r.is_linked() { fatal("$tree is the main checkout; cowt only removes linked worktrees")? }
+    if r.trees.any({ t => t.path == tree && t.locked }) { fatal("$tree is locked (git worktree unlock first)")? }
+    if !force && git(tree, ["status", "--porcelain"]) != .Some("") {
+        fatal("$tree has uncommitted changes; commit them or pass -f (they stay in trash until gc)")?
+    }
+    let c = config(r)
+    if !hooks { c.hooks = false }
+    let ev = Event { main: main.clone(), tree: tree.clone(), branch: r.branch() }
+    let before = try run_hooks("preremove", c, ev, tree)
+    if before is .Err(e) {
+        say(e.msg)
+        fatal("preremove failed; nothing removed")?
+    }
+    let bin = "${parent_of(tree)}/.cowt-trash"
+    let trash = "$bin/${name_of(tree)}-${now("%Y%m%d%H%M%S")}"
+    std.sys.Fs.make_dir_all(bin)?
+    let moved = try std.sys.Fs.rename(tree, trash)
+    if moved is .Err(_) { fatal("could not move $tree to trash")? }
+    let log = std.sys.Fs.open(registry(r), .Append)?
+    let noted = try std.sys.Fs.write_all(log, std.bytes.of_str("$trash\n"))
+    std.sys.Fs.close_quiet(move log)
+    noted?
+    let _ = git(main, ["worktree", "prune"])
+    say("trashed $tree -> $trash (cowt gc deletes it)")
+    let after = try run_hooks("postremove", c, ev, trash)
+    if after is .Err(e) { say("${e.msg}; removal is complete") }
+    print(main)
+}
+
+fn gc() needs { System } fails { Stop, std.sys.IoError } {
+    let r = here()?
+    let file = registry(r)
+    if !present(file) {
+        say("trash is empty")
+        return
+    }
+    let gone: Vec<str> = []
+    for t in text_of(file).lines() {
+        if !t.contains("/.cowt-trash/") {
+            say("skip unexpected trash entry: $t")
+            continue
+        }
+        if present(t) {
+            let done = try std.sys.Fs.remove_tree(t)
+            if done is .Err(_) {
+                say("could not delete $t; it stays in the trash list")
+                continue
+            }
+            print(t)
+        }
+        gone.push(t.clone())
+    }
+    // Read again: another remove may have added an entry meanwhile.
+    let left = [t.clone() for t in text_of(file).split("\n") if !gone.contains(t)]
+    std.sys.Fs.write(file, [b for b in std.bytes.of_str(std.text.join(left, "\n"))])?
+    let _ = git(r.main(), ["worktree", "prune"])
+}
+
+// --- subvol ---
+
+const TO_SUBVOLUME: str = r#"
+new=$1.cowt-subvol old=$1.cowt-old
+[ "$(stat -f -c %T "$1")" = btrfs ] || { echo "skip $2: not on btrfs"; exit; }
+[ -e "$new" ] || [ -e "$old" ] && { echo "$2: $new or $old exists from an interrupted run; remove it"; exit 1; }
+btrfs subvolume create "$new" >/dev/null || { echo "$2: btrfs subvolume create failed"; exit 1; }
+find "$1" -mindepth 1 -maxdepth 1 -print0 | xargs -0 -r -P 8 -n 4 cp -R -P --reflink=always -t "$new" ||
+  { rm -rf "$new"; echo "$2: copy into the subvolume failed; left as is"; exit 1; }
+mv "$1" "$old" && mv "$new" "$1" || { echo "$2: swap failed; the original is at $old"; exit 1; }
+rm -rf "$old"; echo "$2: now a subvolume; new worktrees snapshot it""#
+
+/// Makes this checkout's seeded directories btrfs subvolumes, so seeds snapshot them.
+fn subvol(dir: str) needs { System } fails { Stop } {
+    let r = open(dir)?
+    if !(std.os.target() is .Linux) { fatal("subvol: Linux btrfs only (macOS already clones a directory in one call)")? }
+    if output("btrfs", ["version"]) is .None { fatal("subvol: needs btrfs-progs")? }
+    for i in found_in(r.root, wanted(config(r))) {
+        if is_subvolume("${r.root}/${i.rel}") {
+            say("${i.rel}: already a subvolume")
+            continue
+        }
+        let ok = shown(r.root, ["/bin/sh", "-c", TO_SUBVOLUME.clone(), "sh", "${r.root}/${i.rel}", i.rel.clone()])
+        if !ok { fatal("subvol: stopped at ${i.rel}")? }
+    }
+}
+
+// --- init and the git hook ---
+
+/// Where hooks should call cowt: the installed command when there is one, else the launcher that started this.
+fn self_path() -> str needs { System } {
+    let installed = "${std.sys.Env.var("HOME") ?? ""}/.local/bin/cowt"
+    if is_file(installed) { installed } else { std.sys.Env.var("COWT_SELF") ?? "cowt" }
+}
+
+fn each_repo(args: [str], on: bool) needs { System } fails { std.sys.IoError } {
+    let dirs: Vec<str> = if args.len() == 0 { ["."] } else { [a.clone() for a in args] }
+    for d in dirs {
+        let r = try open(d)
+        if r is .Ok(repo) {
+            if on { init(repo, self_path())? } else { uninit(repo)? }
+        } else { say("skip $d: not a git repo") }
+    }
+}
+
+/// Seeds the new worktree this runs in; the launcher has already turned away every other checkout.
+fn on_post_checkout() needs { System } {
+    let opened = try open(".")
+    let .Ok(r) = opened else { return }
+    if !r.is_linked() { return }
+    let done = try seed(r, config(r), false)
+    if done is .Err(e) {
+        say(e.msg)
+        say("seed failed for ${r.root}; rerun: cowt seed ${r.root}")
+    }
+}
+
+fn seed_command(args: [str]) needs { System } fails { Stop } {
+    let dir = "."
+    for a in args { if a != "--force" { dir = a.clone() } }
+    let r = open(dir)?
+    seed(r, config(r), one_of("--force", args))?
+}
+
+fn run_command(cmd: str, args: [str]) -> u8 needs { System } fails { Stop, std.sys.IoError } {
+    match cmd {
+        "init" => each_repo(args, true)?
+        "uninit" => each_repo(args, false)?
+        "create" => create(args)?
+        "seed" => seed_command(args)?
+        "list" => list()?
+        "remove" | "rm" => remove(args)?
+        "gc" => gc()?
+        "status" => status()?
+        "subvol" => subvol(if args.len() > 0 { args[0] } else { "." })?
+        "shell-init" => {
+            if args.len() == 0 || !one_of(args[0], ["zsh", "bash"]) { fatal("shell-init: zsh or bash")? }
+            print(SHELL_INIT)
+        }
+        "hook" => { if args.len() > 0 && args[0] == "post-checkout" { on_post_checkout() } }
+        "" | "help" | "-h" | "--help" => std.sys.Stdio.eprintln(USAGE)
+        _ => {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { System } {
+        let a = std.os.args()
+        try {
+            if a.is_empty() { run_command("", [])? } else { run_command(a[0], a[1..])? }
+        } catch {
+            Stop { msg } => {
+                say(msg)
+                1
+            }
+            std.sys.IoError { kind, path } => {
+                say("$path: ${kind.message()}")
+                1
+            }
+        }
+    }
+}

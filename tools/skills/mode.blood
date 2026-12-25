@@ -1,0 +1,239 @@
+/// `skills mode`: turns the installed router into the Claude Code "powerball" output style,
+/// and keeps the settings that style depends on.
+namespace skills_tool
+
+const STYLE: str = r#"---
+name: powerball
+description: "yesh's working mode: pick a method, run its steps, prove the work"
+keep-coding-instructions: true
+---
+
+"#
+
+pub struct ModeFlags {
+    pub skills: str
+    pub out: str
+    /// The text to build from; the installed router when empty.
+    pub source: str = ""
+    pub check: bool = false
+    pub hook: bool = true
+    pub shell: bool = true
+    pub attribution: bool = true
+}
+
+/// The text after the YAML block.
+fn without_frontmatter(text: str) -> str fails { Stop } {
+    if !text.starts_with("---\n") { return text.clone() }
+    let .Some(end) = std.text.find_sub_in(text, 4, text.len(), "\n---\n") else { fail Stop { msg: "unterminated YAML frontmatter" } }
+    let at = end + 5
+    while at < text.len() && text.byte(at) == '\n' { at += 1 }
+    text[at..text.len()].clone()
+}
+
+/// The body with relative link targets made absolute, and the targets that are not on disk.
+fn absolute_links(body: str, dir: str) -> (str, Vec<str>) needs { std.sys.Fs } {
+    let out = ""
+    let missing: Vec<str> = []
+    let done: u64 = 0
+    let at: u64 = 0
+    while std.text.find_sub_in(body, at, body.len(), "](") is .Some(open) {
+        let from = open + 2
+        let end = from
+        while end < body.len() && body.byte(end) != ')' && !is_blank(body.byte(end)) { end += 1 }
+        at = from
+        if end >= body.len() || body.byte(end) != ')' || end == from { continue }
+        let target = body[from..end].clone()
+        at = end
+        if target.starts_with("http://") || target.starts_with("https://") || target.starts_with("mailto:") || target.starts_with("#") || target.starts_with("/") { continue }
+        let path = before(target, "#")
+        let full_path = std.path.normalize("$dir/$path")
+        if !is_file(full_path) && !is_dir(full_path) { missing.push("$target -> $full_path") }
+        out.push(body[done..from])
+        out.push(full_path)
+        out.push(target[path.len()..target.len()])
+        done = end
+    }
+    out.push(body[done..body.len()])
+    (out, missing)
+}
+
+/// `object` with `key` set, other members and their order kept.
+fn with_field(object: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    let b = std.json.object()
+    let set = false
+    if object is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == key {
+                b.push(key, value)
+                set = true
+            } else { b.push(keys[i], values[i]) }
+        }
+    }
+    if !set { b.push(key, value) }
+    b.finish()
+}
+
+fn field(object: std.json.Value, key: str) -> std.json.Value {
+    if object.get_view(key) is .Some(v) { v.to_owned() } else { std.json.object().finish() }
+}
+
+fn text_at(object: std.json.Value, key: str) -> str {
+    if object.get_view(key) is .Some(v) { v.as_str() ?? "" } else { "" }
+}
+
+fn elements(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for i in 0..v.len() { if v.at_view(i) is .Some(item) { out.push(item.to_owned()) } }
+    out
+}
+
+fn list_of(items: Vec<std.json.Value>) -> std.json.Value fails { Stop } {
+    let texts: Vec<str> = [i.encode() for i in items]
+    parsed("[${joined(texts, ",")}]", "hook")?
+}
+
+pub fn parsed(text: str, what: str) -> std.json.Value fails { Stop } {
+    try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => { fail Stop { msg: "$what: not valid JSON" } } }
+}
+
+struct Settings {
+    path: str
+    root: std.json.Value
+    /// Update the file; otherwise only report.
+    write: bool
+    dirty: bool = false
+    notes: Vec<str> = []
+}
+
+fn Settings.set(mut s: Settings, key: str, value: std.json.Value) {
+    s.root = with_field(s.root, key, value)
+    s.dirty = true
+}
+
+/// One UserPromptSubmit hook runs the router reminder; older copies of it are dropped.
+fn Settings.hook(mut s: Settings, script: str) needs { std.sys.Fs, std.sys.Process } fails { Stop } {
+    if !is_file(script) {
+        s.notes.push("turn reminder: $script missing; hook left as is")
+        return
+    }
+    let hooks = field(s.root, "hooks")
+    let groups = field(hooks, "UserPromptSubmit")
+    let keep: Vec<std.json.Value> = []
+    for group in elements(groups) {
+        let all = elements(field(group, "hooks"))
+        let rest: Vec<std.json.Value> = []
+        for h in all {
+            let command = text_at(h, "command")
+            if !command.contains("turn-reminder.py") && !command.contains("scripts/powerball turn") { rest.push(h.clone()) }
+        }
+        if rest.len() == all.len() { keep.push(group.clone()) } else if !rest.is_empty() { keep.push(with_field(group, "hooks", list_of(rest)?)) }
+    }
+    let command = std.json.encode("$script turn")
+    keep.push(parsed("{\"hooks\":[{\"type\":\"command\",\"command\":$command,\"timeout\":5}]}", "hook")?)
+    let want = list_of(keep)?
+    if want.encode() == groups.encode() {
+        s.notes.push("turn reminder: installed")
+    } else if s.write {
+        // The first run compiles the program, which would outlast the hook's timeout.
+        if !runs(script) {
+            s.notes.push("turn reminder: not installed; `$script turn` does not run (it needs Blood: https://github.com/anomalyco/blood)")
+            return
+        }
+        s.set("hooks", with_field(hooks, "UserPromptSubmit", want))
+        s.notes.push("turn reminder: installed in ${s.path}")
+    } else { s.notes.push("turn reminder: not installed; rerun scripts/skills mode") }
+}
+
+fn runs(script: str) -> bool needs { std.sys.Process } {
+    let c = std.sys.command(script)
+    c.args = ["turn"]
+    try { is_ok(std.sys.Process.run_status(c)?) } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn is_ok(o: std.sys.Output) -> bool { o.status == .Code { code: 0 } }
+
+/// The first bash 4 or newer on disk; macOS /bin/bash is 3.2.
+fn modern_bash() -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    for path in ["/opt/homebrew/bin/bash", "/usr/local/bin/bash", "/usr/bin/bash", "/bin/bash"] {
+        if !is_file(path) { continue }
+        let major = try { output(path, ["-c", "echo $${BASH_VERSINFO[0]}"], "/")? } catch { Stop { .. } => "0" }
+        if (number(major.trim()) ?? 0) >= 4 { return .Some(path.clone()) }
+    }
+    .None
+}
+
+/// Agents write bash. Under zsh their commands hit unmatched globs, `=word` expansion and
+/// shell aliases, so point Claude Code at a modern bash. macOS also has no `timeout`.
+fn Settings.shell(mut s: Settings) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let env = field(s.root, "env")
+    let now = text_at(env, "CLAUDE_CODE_SHELL")
+    if now != "" {
+        s.notes.push("agent shell: $now")
+    } else if leaf(std.sys.Env.var("SHELL") ?? "") == "bash" {
+        s.notes.push("agent shell: login shell is bash")
+    } else if modern_bash() is .Some(bash) {
+        if s.write {
+            s.set("env", with_field(env, "CLAUDE_CODE_SHELL", std.json.Value.Str { value: bash.clone() }))
+            s.notes.push("agent shell: set CLAUDE_CODE_SHELL=$bash in ${s.path}")
+        } else { s.notes.push("agent shell: not set; rerun scripts/skills mode") }
+    } else { s.notes.push("agent shell: no bash >= 4 found; run `brew install bash` and rerun") }
+    let path = std.sys.Env.var("PATH") ?? ""
+    for dir in path.split(":") { if is_file("$dir/timeout") { return } }
+    s.notes.push("timeout: missing; run `brew install coreutils`")
+}
+
+/// Empty strings tell Claude Code to add no Co-Authored-By trailer and no "Generated with" line.
+fn Settings.attribution(mut s: Settings) fails { Stop } {
+    let want = parsed(r#"{"commit":"","pr":""}"#, "attribution")?
+    if field(s.root, "attribution").encode() == want.encode() {
+        s.notes.push("attribution: off")
+    } else if s.write {
+        s.set("attribution", want)
+        s.notes.push("attribution: turned off in ${s.path}")
+    } else { s.notes.push("attribution: on; rerun scripts/skills mode") }
+}
+
+/// Settings as asked for by the flags; written once when something changed.
+fn settings(f: ModeFlags) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Stop } {
+    if !(f.hook || f.shell || f.attribution) { return [] }
+    let path = full("~/.claude/settings.json")
+    let root = if is_file(path) { parsed(read(path)?, path)? } else { std.json.object().finish() }
+    if !root.is_object() { fail Stop { msg: "$path: not a JSON object" } }
+    let s = Settings { path, root, write: !f.check }
+    if f.hook { s.hook("${f.skills}/$ROUTER/scripts/powerball")? }
+    if f.shell { s.shell() }
+    if f.attribution { s.attribution()? }
+    if s.dirty { write(s.path, "${std.json.encode_pretty(s.root)}\n")? }
+    s.notes.clone()
+}
+
+/// What differs between the installed style and the build, as the first 40 diff lines.
+fn difference(out: str, text: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Stop } {
+    let tmp = "${std.sys.temp_dir()}/powerball-build-${sha(std.bytes.of_str(text), 16)}.md"
+    write(tmp, text)?
+    let old = if is_file(out) { out.clone() } else { "/dev/null" }
+    let diff = output("diff", ["-u", old, tmp.clone()], "/")?
+    try { std.sys.Fs.remove(tmp)? } catch { std.sys.IoError { .. } => { fail Stop { msg: "$tmp: cannot remove" } } }
+    let lines: Vec<str> = [l.clone() for l in diff.lines()]
+    if lines.len() <= 40 { return diff }
+    "${joined(lines[0..40].to_vec(), "\n")}\n... (${lines.len() - 40} more diff lines)\n"
+}
+
+pub fn mode(f: ModeFlags) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop } {
+    let dir = "${f.skills}/$ROUTER"
+    let source = if f.source == "" { "$dir/SKILL.md" } else { f.source.clone() }
+    let (body, missing) = absolute_links(without_frontmatter(read(source)?)?, dir)
+    if !missing.is_empty() { fail Stop { msg: "link targets missing on disk:\n  ${joined(missing, "\n  ")}" } }
+    let text = "$STYLE<!-- Generated from $source; do not edit; run scripts/skills mode -->\n\n$body"
+    if !f.check {
+        write(f.out, text)?
+        say("wrote ${f.out}\n")?
+        for note in settings(f)? { say("$note\n")? }
+        return 0
+    }
+    for note in settings(f)? { std.sys.Stdio.eprintln(note) }
+    if is_file(f.out) && read(f.out)? == text { return 0 }
+    std.sys.Stdio.eprintln("powerball style is stale; rerun scripts/skills mode")
+    std.sys.Stdio.eprintln(difference(f.out, text)?.trim_end())
+    1
+}

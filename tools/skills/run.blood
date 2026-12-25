@@ -1,0 +1,306 @@
+/// Runs cases against a real agent. Each gets its own throwaway workspace holding only the fixture repo
+/// and the skills under test, so results reflect the skills' text and not whatever is installed.
+namespace skills_tool
+
+const PREFIX: str = "Use yesh-router. "
+
+pub struct RunFlags {
+    pub harness: str = "claude"
+    pub model: str
+    pub effort: str = ""
+    /// Overrides every case's own activation.
+    pub activation: str = ""
+    pub label: str = ""
+    pub skills: str
+    pub jobs: u64 = 4
+    pub keep: bool = false
+}
+
+@derive(std.Json)
+pub struct Outcome {
+    pub id: str
+    pub file: str = ""
+    pub tier: str = ""
+    pub activation: str = ""
+    pub passed: bool
+    /// Stopped by an account limit or outage, which says nothing about the skills.
+    pub infra: bool = false
+    pub checks: Vec<Verdict> = []
+    pub skills_used: Vec<str> = []
+    pub skill_files_read: Vec<str> = []
+    pub edits: Vec<str> = []
+    /// Edits git reported in the workspace, kept so a saved run can be graded again.
+    pub ws_edits: Option<Vec<str>> = .None
+    pub discovered_skills: Option<u64> = .None
+    pub metrics: Option<Metrics> = .None
+    pub final_text: str = ""
+    pub workspace: str = ""
+}
+
+@derive(std.Json)
+pub struct Meta {
+    pub harness: str
+    pub model: str = ""
+    pub effort: str = ""
+    pub activation_override: Option<str> = .None
+    pub label: str = ""
+    pub skills_source: str = ""
+    pub skills_hash: str = ""
+    pub repo_rev: str = ""
+    pub repo_dirty: bool = false
+    pub cases: Vec<str> = []
+    pub started: str = ""
+}
+
+/// What the trials need from this process; they run on several threads, which cannot read it themselves.
+struct Setting {
+    evals: str
+    env: Vec<str>
+    temp: str
+}
+
+/// Routing cases stop once a method has been picked; task cases run to the end.
+fn max_turns(tier: str) -> u64 { if tier == "task" { 60 } else { 8 } }
+
+fn seconds(tier: str) -> u64 { if tier == "task" { 1500 } else { 300 } }
+
+const OUTAGE: str = "session limit|usage limit|rate.?limit|overloaded|model is not supported|model_not_found|unknown model"
+
+/// Grades one transcript. Needs nothing but its arguments, so saved runs can be graded again.
+pub fn evaluate(c: Case, harness: str, activation: str, t: Transcript, ws_edits: Vec<str>, took: Metrics) -> Outcome fails { Stop } {
+    let tr = t.clone()
+    for e in ws_edits { tr.events.push(Event { did: .Edit, name: e.clone() }) }
+    if tr.metrics.duration_s is .None { tr.metrics.duration_s = took.duration_s }
+    tr.metrics.timed_out = took.timed_out
+    let late = took.timed_out ?? false
+    // Reaching the turn or time cap is how a routing case is meant to stop.
+    if c.tier == "route" && (late || (tr.metrics.stop ?? "") == "error_max_turns") { tr.error = "" } else if late { tr.error = "timed out after ${seconds(c.tier)}s" }
+    let checks = grade(tr, c.expect, activation)?
+    let passed = true
+    for v in checks { if !v.passed { passed = false } }
+    Outcome {
+        id: c.id.clone(), file: c.file.clone(), tier: c.tier.clone(), activation: activation.clone(),
+        passed, infra: found(OUTAGE, Flags { i: true }, tr.error)?, checks,
+        skills_used: tr.named(.Skill), skill_files_read: tr.named(.Read), edits: tr.named(.Edit), ws_edits: .Some(ws_edits.clone()),
+        discovered_skills: if harness == "claude" { .Some(tr.discovered) } else { .None },
+        metrics: .Some(tr.metrics.clone()), final_text: last_chars(tr.final_text, 2000),
+    }
+}
+
+pub fn known_skills(dir: str) -> Set<str> needs { std.sys.Fs } {
+    let out: Set<str> = Set.new()
+    for n in skill_names(dir) { let _ = out.insert(n.clone()) }
+    out
+}
+
+/// Runs a command that must succeed.
+fn must(program: str, args: Vec<str>, cwd: str) needs { std.sys.Process } fails { Stop } {
+    let c = std.sys.command(program)
+    c.args = args.clone()
+    c.cwd = cwd.clone()
+    let o = try { std.sys.Process.run_status(c)? } catch { std.sys.IoError { .. } => { fail Stop { msg: "cannot run $program" } } }
+    if !is_ok(o) { stop("$program failed: ${last_chars(o.stderr.trim(), 300)}")? }
+}
+
+/// Builds the fixture repo at `ws` and copies the skills in; links are copied as what they point at.
+pub fn stage(c: Case, evals: str, skills: str, ws: str) -> str needs { std.sys.Process } fails { Stop } {
+    must("sh", ["$evals/fixtures/${c.fixture}/setup.sh", ws.clone()], "/")?
+    let root = "$ws/.claude/skills"
+    let copy = r#"mkdir -p "$2" && tar -C "$1" --exclude .DS_Store --exclude __pycache__ --exclude .blood -chf - . | tar -C "$2" -xf -"#
+    must("bash", ["-o", "pipefail", "-c", copy, "stage", skills.clone(), root.clone()], "/")?
+    root
+}
+
+/// Adapts the staged copy to an activation mode and returns the text to add to the system prompt.
+/// The user's prompt stays the same across modes.
+pub fn prepare(activation: str, root: str) -> str needs { std.sys.Fs } fails { Stop } {
+    if activation == "preload" {
+        let router = "$root/$ROUTER"
+        let (text, missing) = absolute_links(without_frontmatter(read("$router/SKILL.md")?)?, router)
+        if !missing.is_empty() { stop("missing router targets: ${listed(missing)}")? }
+        return text
+    }
+    if activation != "minimal" && activation != "native" { return "" }
+    let hidden: Vec<str> = if activation == "minimal" { skill_names(root) } else { [ROUTER] }
+    for name in hidden {
+        let path = "$root/$name/SKILL.md"
+        let .Some(parts) = cut(read(path)?, "\n---\n") else {
+            stop("$path: no frontmatter")?
+            return ""
+        }
+        let front: Vec<str> = [l.clone() for l in parts.0.split("\n") if !l.starts_with("disable-model-invocation:")]
+        write(path, "${joined(front, "\n")}\ndisable-model-invocation: true\n---\n${parts.1}")?
+    }
+    if activation == "minimal" { "For nontrivial work follow .claude/skills/$ROUTER/SKILL.md." } else { "" }
+}
+
+fn command_line(f: RunFlags, prompt: str, turns: u64, root: str, mode: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let effort = "--effort"
+    if f.harness == "pi" {
+        out = ["pi", "-p", prompt.clone(), "--mode", "json", "--no-session", "--no-skills", "--no-context-files", "--no-extensions"]
+        for n in skill_names(root) {
+            out.push("--skill")
+            out.push("$root/$n")
+        }
+        effort = "--thinking"
+    } else {
+        out = ["claude", "-p", prompt.clone(), "--output-format", "stream-json", "--verbose", "--setting-sources", "project", "--strict-mcp-config", "--permission-mode", "bypassPermissions", "--no-session-persistence", "--max-turns", "$turns"]
+    }
+    for (flag, value) in [("--model", f.model.clone()), (effort, f.effort.clone()), ("--append-system-prompt", mode.clone())] {
+        if value != "" {
+            out.push(flag.clone())
+            out.push(value.clone())
+        }
+    }
+    out
+}
+
+/// The environment without what a parent agent session sets for its children. Inheriting that turns the
+/// harness into a nested session, which hides project skills and redirects models. Provider switches are
+/// sign-in, not session state, so they stay.
+fn clean_env() -> Vec<str> needs { std.sys.Env } {
+    // A case that opens a page would open a tab on the user's screen; `true` opens nothing.
+    let out: Vec<str> = ["BROWSER=true"]
+    for (k, v) in std.sys.Env.vars() {
+        let session = false
+        for p in ["CLAUDE", "AI_AGENT", "__CF", "CODEX_", "PI_CODING_AGENT"] { if k.starts_with(p) { session = true } }
+        let sign_in = k == "CLAUDE_CODE_USE_BEDROCK" || k == "CLAUDE_CODE_USE_VERTEX" || k == "CLAUDE_CODE_USE_FOUNDRY"
+        if k != "BROWSER" && (sign_in || !session) { out.push("$k=$v") }
+    }
+    out
+}
+
+fn tried(c: Case, dir: str, f: RunFlags, host: Setting) -> Outcome needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Stop } {
+    let activation = if f.activation != "" { f.activation.clone() } else { c.activation.clone() }
+    let log = "$dir/transcript.jsonl"
+    write(log, "")?
+    // Outside this repo, so none of its instruction files leak in.
+    let temp = output("mktemp", ["-d", "${host.temp}/skilleval-${c.id.replace("#", "-")}-XXXXXX"], "/")?.trim().clone()
+    if temp == "" { stop("cannot make a temporary folder")? }
+    let ws = "$temp/repo"
+    let root = stage(c, host.evals, f.skills, ws)?
+    let mode = prepare(activation, root)?
+    let prompt = if activation == "router" { "$PREFIX${c.prompt}" } else { c.prompt.clone() }
+    // pi waits on an open stdin.
+    let agent = std.sys.command("sh")
+    agent.args = ["-c", r#"exec "$@" </dev/null"#, "sh"]
+    for a in command_line(f, prompt, max_turns(c.tier), root, mode) { agent.args.push(a.clone()) }
+    agent.cwd = ws.clone()
+    agent.env = .Some(host.env.clone())
+    agent.stdout = .File { path: log.clone(), append: false }
+    agent.stderr = .Null
+    agent.timeout_ns = seconds(c.tier) * 1000000000
+    let timer = std.time.Timer.start()
+    let ran = try { std.sys.Process.run_status(agent)? } catch { std.sys.IoError { .. } => { fail Stop { msg: "cannot run ${f.harness}" } } }
+    let took = Metrics { duration_s: .Some(rounded(timer.elapsed_ms().to_f64() / 1000.0, 1)), timed_out: .Some(ran.timed_out) }
+    let stream = read(log)?
+    if f.harness == "pi" {
+        // pi repeats the whole message for every token.
+        let kept: Vec<str> = [l.clone() for l in stream.split("\n") if !l.contains(r#""type":"message_update""#)]
+        stream = joined(kept, "\n")
+        write(log, stream)?
+    }
+    // Asked of git, so edits made through the shell count too.
+    let status = output("git", ["status", "--porcelain", "--untracked-files=all", "--", ".", ":!.claude"], ws)?
+    let edits: Vec<str> = [l[3..l.len()].clone() for l in status.lines() if l.len() > 3]
+    edits.sort()
+    let o = evaluate(c, f.harness, activation, transcript(f.harness, stream, known_skills(root)), edits, took)?
+    if f.keep { o.workspace = ws } else { must("rm", ["-rf", temp], "/")? }
+    o
+}
+
+fn save(path: str, o: Outcome) needs { std.sys.Fs } fails { Stop } { write(path, "${std.json.encode_pretty(o)}\n")? }
+
+/// A case that cannot run is reported as failed so it does not hide the others.
+fn run_one(c: Case, run_dir: str, f: RunFlags, host: Setting) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let dir = "$run_dir/${c.id}"
+    let line = ""
+    let o = try { tried(c, dir, f, host)? } catch {
+        Stop { msg } => {
+            line = "ERROR ${c.id}: $msg"
+            Outcome { id: c.id.clone(), file: c.file.clone(), tier: c.tier.clone(), passed: false, checks: [Verdict { name: "harness", passed: false, detail: msg }] }
+        }
+    }
+    if line == "" { line = "${if o.passed { "PASS" } else { "FAIL" }}  ${c.id}" }
+    try {
+        save("$dir/result.json", o)?
+        say("$line\n")?
+        ""
+    } catch { Stop { msg } => msg }
+}
+
+fn content_hash(root: str) -> str needs { std.sys.Fs } fails { Stop } {
+    let h = std.crypto.Sha256.new()
+    for f in files_under(root) {
+        h.update(std.bytes.of_str(f))
+        let bytes = try { std.sys.Fs.read("$root/$f")? } catch { std.sys.IoError { .. } => { fail Stop { msg: "$root/$f: cannot read file" } } }
+        h.update(bytes)
+    }
+    let digest: Vec<u8> = [b for b in h.finish()]
+    std.text.to_hex(digest)[0..12].clone()
+}
+
+pub fn run(cases: Vec<Case>, f: RunFlags) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Stop } {
+    let now = try { std.time.local(std.sys.Clock.wall())? } catch { std.sys.IoError { .. } => { fail Stop { msg: "cannot read the local time" } } }
+    let stamp = std.time.format_civil(now, "%Y%m%d-%H%M%S")
+    let name = stamp.clone()
+    for part in [f.harness.clone(), f.model.clone(), f.activation.clone(), f.label.clone()] { if part != "" { name.push("-${part.replace("/", "_")}") } }
+    let dir = "${eval_dir()}/results/$name"
+    if is_dir(dir) { stop("$dir already exists")? }
+    let meta = Meta {
+        harness: f.harness.clone(), model: f.model.clone(), effort: f.effort.clone(), activation_override: if f.activation == "" { Option<str>.None } else { Option<str>.Some(f.activation.clone()) }, label: f.label.clone(),
+        skills_source: f.skills.clone(), skills_hash: content_hash(f.skills)?,
+        repo_rev: output("git", ["rev-parse", "--short", "HEAD"], repo())?.trim().clone(),
+        repo_dirty: output("git", ["status", "--porcelain", "--", "skills"], repo())? != "",
+        cases: [c.id.clone() for c in cases], started: stamp,
+    }
+    write("$dir/meta.json", "${std.json.encode_pretty(meta)}\n")?
+    let host = Setting { evals: eval_dir(), env: clean_env(), temp: std.path.normalize(std.sys.temp_dir()) }
+    for problem in std.tasks.for_n_bounded(cases.len(), f.jobs, |i| run_one(cases[i], dir, f, host)) { if problem != "" { stop(problem)? } }
+    dir
+}
+
+pub fn meta_of(run_dir: str) -> Meta needs { std.sys.Fs } fails { Stop } {
+    let path = "$run_dir/meta.json"
+    try { std.json.decode<Meta>(read(path)?)? } catch {
+        Stop { msg } => { fail Stop { msg } }
+        std.json.Bad { .. } => { fail Stop { msg: "$path: not the JSON expected" } }
+    }
+}
+
+/// The saved results of a run, by case id.
+pub fn outcomes(run_dir: str) -> Vec<Outcome> needs { std.sys.Fs } fails { Stop } {
+    let out: Vec<Outcome> = []
+    for name in names_in(run_dir) {
+        let path = "$run_dir/$name/result.json"
+        if !is_file(path) { continue }
+        out.push(try { std.json.decode<Outcome>(read(path)?)? } catch {
+            Stop { msg } => { fail Stop { msg } }
+            std.json.Bad { .. } => { fail Stop { msg: "$path: not the JSON expected" } }
+        })
+    }
+    out.sort_by { a, b => a.id.cmp(b.id) }
+    out
+}
+
+/// Grades saved transcripts again with today's cases and checks. No agent runs.
+pub fn regrade(run_dir: str) needs { std.sys.Env, std.sys.Fs } fails { Stop } {
+    let meta = meta_of(run_dir)?
+    let known = known_skills(meta.skills_source)
+    let cases: Map<str, Case> = Map.new()
+    for c in all_cases()? { cases.insert(c.id.clone(), c.clone()) }
+    for old in outcomes(run_dir)? {
+        let log = "$run_dir/${old.id}/transcript.jsonl"
+        let .Some(c) = cases.lookup(before(old.id, "#")) else { continue }
+        if !is_file(log) { continue }
+        c.id = old.id.clone()
+        let was = old.metrics.clone() ?? Metrics {}
+        let took = Metrics { duration_s: was.duration_s, timed_out: was.timed_out }
+        let t = transcript(meta.harness, read(log)?, known)
+        let activation = if old.activation != "" { old.activation.clone() } else { c.activation.clone() }
+        let edits = old.ws_edits.clone() ?? old.edits.clone()
+        let o = Outcome { workspace: old.workspace.clone(), ..evaluate(c, meta.harness, activation, t, edits, took)? }
+        save("$run_dir/${old.id}/result.json", o)?
+    }
+}

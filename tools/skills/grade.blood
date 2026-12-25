@@ -1,0 +1,166 @@
+/// Checks a transcript against what a case expects. Each key of `expect` is one check.
+namespace skills_tool
+
+@derive(std.Json)
+pub struct Verdict {
+    pub name: str
+    pub passed: bool
+    pub detail: str = ""
+}
+
+const LISTS: str = "methods any_method not_methods reads edits_any answer observed commands"
+const FLAGS: str = "no_methods no_edits no_text_diagram"
+
+fn pattern_flags(key: str) -> Option<Flags> {
+    if key == "answer" { .Some(Flags { i: true, s: true }) } else if key == "observed" { .Some(Flags { i: true, m: true }) } else if key == "commands" { .Some(Flags {}) } else { .None }
+}
+
+/// Fails on an unknown key, a value of the wrong kind, or a pattern that cannot be read.
+pub fn check_expect(expect: std.json.Value) fails { Stop } {
+    if !expect.is_object() { stop("expect must be a table")? }
+    for k in keys_of(expect) {
+        let v = field(expect, k)
+        if LISTS.split(" ").contains(k) {
+            if v.kind() != .Array || words(v).len() != v.len() { stop("$k must be a list of strings")? }
+            if pattern_flags(k) is .Some(f) { for p in words(v) { let _ = regex(p, f)? } }
+        } else if FLAGS.split(" ").contains(k) {
+            if !v.is_bool() { stop("$k must be true or false")? }
+        } else if k == "max_skill_files" {
+            if v.as_u64() is .None { stop("$k must be a number")? }
+        } else { stop("unknown expectation $k")? }
+    }
+}
+
+/// The patterns that match none of `texts`.
+fn unmatched(patterns: Vec<str>, flags: Flags, texts: Vec<str>) -> Vec<str> fails { Stop } {
+    let out: Vec<str> = []
+    for p in patterns {
+        let re = regex(p, flags)?
+        let hit = for t in texts { if re.matches(t) { break true } } else { false }
+        if !hit { out.push(p.clone()) }
+    }
+    out
+}
+
+fn shared(a: Vec<str>, b: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in a { if b.contains(x) { add_new(mut out, x) } }
+    out.sort()
+    out
+}
+
+/// Whether any of `parts` occurs in `path`.
+fn mentions(path: str, parts: Vec<str>) -> bool {
+    for p in parts { if path.contains(p) { return true } }
+    false
+}
+
+fn verdict(name: str, bad: Vec<str>, wrong: str, right: str) -> Verdict {
+    Verdict { name: name.clone(), passed: bad.is_empty(), detail: if bad.is_empty() { right.clone() } else { "$wrong ${listed(bad)}" } }
+}
+
+fn graded(t: Transcript, key: str, value: std.json.Value) -> Verdict fails { Stop } {
+    let want = words(value)
+    let on = value.as_bool() ?? true
+    if key == "methods" {
+        let used = t.methods()
+        return verdict(key, [m.clone() for m in want if !used.contains(m)], "missing", "used ${listed(want)}")
+    }
+    if key == "any_method" || key == "edits_any" {
+        let edits = key == "edits_any"
+        let hit = if edits { [e.clone() for e in t.named(.Edit) if mentions(e, want)] } else { shared(want, t.methods()) }
+        let did = if edits { "edited" } else { "used" }
+        let none = if edits { "no edit to" } else { "none of" }
+        return Verdict { name: key.clone(), passed: !hit.is_empty(), detail: if hit.is_empty() { "$none ${listed(want)}" } else { "$did ${listed(hit)}" } }
+    }
+    if key == "not_methods" { return verdict(key, shared(want, t.methods()), "used", "none used") }
+    if key == "no_methods" || key == "no_edits" {
+        let hit: Vec<str> = if key == "no_edits" { t.named(.Edit) } else { [m.clone() for m in t.methods() if m != ROUTER] }
+        let v = if key == "no_edits" { verdict(key, hit, "edited", "no edits") } else { verdict(key, hit, "used", "none used") }
+        return Verdict { passed: v.passed || !on, ..v }
+    }
+    if key == "reads" {
+        let files = t.named(.Read)
+        let missing: Vec<str> = []
+        for w in want {
+            let hit = false
+            for f in files { if f.contains(w) { hit = true } }
+            if !hit { missing.push(w.clone()) }
+        }
+        return verdict(key, missing, "missing", "read ${listed(want)}")
+    }
+    if key == "no_text_diagram" {
+        let hits: Vec<str> = []
+        if t.texts.is_empty() { hits = text_diagrams(t.final_text) }
+        for text in t.texts { for h in text_diagrams(text) { hits.push(h.clone()) } }
+        let shown: Vec<str> = [hits[i].clone() for i in 0..hits.len() if i < 2]
+        return Verdict { name: key.clone(), passed: hits.is_empty() || !on, detail: if hits.is_empty() { "none" } else { "box art in ${hits.len()} block(s): ${listed(shown)}" } }
+    }
+    if key == "max_skill_files" {
+        let n = t.named(.Read).len()
+        let limit = value.as_u64() ?? 0
+        return Verdict { name: key.clone(), passed: n <= limit, detail: "$n skill files read (limit $limit)" }
+    }
+    let flags = pattern_flags(key) ?? Flags {}
+    if key == "answer" { return verdict(key, unmatched(want, flags, [t.final_text.clone()])?, "no match for", "matched") }
+    // Only a tool result is evidence; a command, brief or claim is not.
+    if key == "observed" { return verdict(key, unmatched(want, flags, t.outputs)?, "missing output", "observed") }
+    let commands: Vec<str> = [e.detail.clone() for e in t.events if e.did == .Shell]
+    verdict(key, unmatched(want, flags, commands)?, "missing command", "matched")
+}
+
+pub fn grade(t: Transcript, expect: std.json.Value, activation: str) -> Vec<Verdict> fails { Stop } {
+    let out: Vec<Verdict> = []
+    if t.error != "" { out.push(Verdict { name: "run", passed: false, detail: first_chars(t.error, 200) }) }
+    if activation == "router" {
+        let loaded = t.named(.Skill).contains(ROUTER)
+        out.push(Verdict { name: "router_loaded", passed: loaded, detail: if loaded { "loaded" } else { "router not loaded" } })
+    }
+    for k in keys_of(expect) { out.push(graded(t, k, field(expect, k))?) }
+    out
+}
+
+const CODE: str = "python py ts tsx js javascript bash sh zsh json sql diff rust go yaml toml viz"
+const ART: str = "─ │ ┌ ┐ └ ┘ ├ ┤ ┬ ┴ ┼ ▶ ◀ ► ◄ ▼ ▲ → ← ↓ ↑ -> <- =>"
+
+/// Whether a line of a fenced block holds box or arrow art; a file-tree prefix does not count.
+fn is_art(line: str) -> bool {
+    let rest = line.trim_start()
+    let s = rest.clone()
+    while s.starts_with("│") { s = s["│".len()..s.len()].trim_start() }
+    if s.starts_with("├──") || s.starts_with("└──") { rest = s["├──".len()..s.len()].clone() }
+    mentions(rest, ART.split(" "))
+}
+
+/// The first line of each fenced block, other than code, with three or more lines of box or arrow art.
+/// Such art is unreadable in T3 Code and on GitHub. `tools/session-pull/audit.blood` counts the same thing.
+pub fn text_diagrams(text: str) -> Vec<str> {
+    let hits: Vec<str> = []
+    if !text.contains("```") { return hits }
+    // A ```markdown wrapper holds its own fences, so drop its opening line.
+    let s = ""
+    for line in text.split("\n") {
+        let bare = line.trim_end()
+        let tag = std.text.trim_matches(bare, "`")
+        if bare.starts_with("```") && (tag == "markdown" || tag == "md") { continue }
+        s.push(line)
+        s.push("\n")
+    }
+    let i: u64 = 0
+    while std.text.find_sub_in(s, i, s.len(), "```") is .Some(at) {
+        let end = at + 3
+        while end < s.len() && is_ident(s.byte(end)) { end += 1 }
+        if end >= s.len() || s.byte(end) != '\n' {
+            i = at + 1
+            continue
+        }
+        let .Some(close) = std.text.find_sub_in(s, end + 1, s.len(), "```") else { return hits }
+        i = close + 3
+        if CODE.split(" ").contains(std.text.ascii_lower_str(s[at + 3..end].clone())) { continue }
+        let body = s[end + 1..close].clone()
+        let art: u64 = 0
+        for line in body.lines() { if is_art(line) { art += 1 } }
+        if art >= 3 { hits.push(first_chars(before(body.trim(), "\n"), 80)) }
+    }
+    hits
+}

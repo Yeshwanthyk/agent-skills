@@ -1,0 +1,115 @@
+/// Which checkout donates each directory: the one whose lockfile matches, and among those the last installed or built.
+namespace cowt_cli
+
+const NODE_LOCKS: [str; 6] = ["pnpm-lock.yaml", "package-lock.json", "yarn.lock", "bun.lock", "bun.lockb", "npm-shrinkwrap.json"]
+const PYTHON_LOCKS: [str; 6] = ["uv.lock", "poetry.lock", "pdm.lock", "Pipfile.lock", "pylock.toml", "requirements.txt"]
+const OTHER_LOCKS: [str; 2] = ["Gemfile.lock", "composer.lock"]
+
+pub struct Donor {
+    root: str,
+    /// Its lockfile equals the new worktree's.
+    matches: bool,
+    /// The root of a btrfs subvolume, which one snapshot clones.
+    snapshot: bool = false,
+    built: i64 = 0,
+}
+
+/// The names a directory holds; empty when it cannot be read.
+pub fn names(dir: str) -> Vec<str> needs { std.sys.Fs } { [e.name.clone() for e in list_dir(dir)] }
+
+fn locks_for(i: Item) -> Vec<str> {
+    if i.kind is .Cargo { return ["Cargo.lock"] }
+    if i.kind is .Venv { return [n.clone() for n in PYTHON_LOCKS] }
+    let out: Vec<str> = [n.clone() for n in NODE_LOCKS]
+    if !i.rel.ends_with("node_modules") {
+        for n in PYTHON_LOCKS { out.push(n.clone()) }
+        for n in OTHER_LOCKS { out.push(n.clone()) }
+    }
+    move out
+}
+
+/// The nearest lockfile at or above the item in the new worktree, relative to its root.
+pub fn lock_of(tree: str, i: Item) -> Option<str> needs { std.sys.Fs } {
+    let locks = locks_for(i)
+    let dir = i.rel.clone()
+    while dir != "" {
+        dir = parent_of(dir)
+        for n in locks {
+            let at = under(dir, n)
+            if is_file("$tree/$at") { return .Some(at) }
+        }
+    }
+    .None
+}
+
+/// When the directory was last installed or built, from the files each tool rewrites when it finishes.
+fn built_at(dir: str, kind: Kind) -> i64 needs { std.sys.Fs } {
+    let marks: Vec<str> = []
+    if kind is .Cargo {
+        for p in names(dir) { for m in ["deps", ".fingerprint"] { marks.push("$dir/$p/$m") } }
+    } else if kind is .Venv {
+        for p in names("$dir/lib") { marks.push("$dir/lib/$p/site-packages") }
+    } else {
+        for m in [".modules.yaml", ".package-lock.json", ".yarn-state.yml", ".yarn-integrity"] { marks.push("$dir/$m") }
+    }
+    let newest: i64 = 0
+    for m in marks { newest = std.num.max(newest, modified(m)) }
+    if newest > 0 { newest } else { modified(dir) }
+}
+
+fn modified(path: str) -> i64 needs { std.sys.Fs } {
+    let r = try std.sys.Fs.stat(path)
+    if r is .Ok(st) { st.modified.ns } else { 0 }
+}
+
+/// Whether one snapshot can clone the directory: a btrfs subvolume's root is always inode 256.
+pub fn is_subvolume(dir: str) -> bool needs { std.sys.Fs } {
+    if !(std.os.target() is .Linux) { return false }
+    let r = try std.sys.Fs.stat(dir)
+    if r is .Ok(st) { st.inode == 256 } else { false }
+}
+
+pub fn read_or_none(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let r = try std.sys.Fs.read(path)
+    if move r is .Ok(bytes) { .Some(bytes) } else { .None }
+}
+
+/// Every checkout that has the directory, best first.
+pub fn donors_of(i: Item, tree: str, main: str, roots: [str], lock: Option<str>) -> Vec<Donor> needs { std.sys.Fs } {
+    let out: Vec<Donor> = []
+    let mine: Option<Vec<u8>> = if lock is .Some(l) { read_or_none("$tree/$l") } else { .None }
+    for root in roots {
+        let dir = "$root/${i.rel}"
+        if !is_dir(dir) { continue }
+        let matches = if lock is .Some(l) { mine != .None && read_or_none("$root/$l") == mine } else { false }
+        out.push(Donor { root: root.clone(), matches, snapshot: is_subvolume(dir), built: built_at(dir, i.kind) })
+    }
+    out.sort_by({ a, b => before(a, b, main) })
+    move out
+}
+
+/// Matching lockfiles first (a snapshot, then the freshest), then main, then the rest by freshness.
+pub fn before(a: Donor, b: Donor, main: str) -> std.Ordering {
+    let (x, y) = (rank(a, main), rank(b, main))
+    if x != y { x.cmp(y) } else { b.built.cmp(a.built) }
+}
+
+fn rank(d: Donor, main: str) -> u64 {
+    if d.matches { if d.snapshot { 0 } else { 1 } } else if d.root == main { 2 } else { 3 }
+}
+
+/// The lock files a running cargo build may hold, in `target/<profile>` and `target/<triple>/<profile>`.
+pub fn cargo_locks(target: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for profile in names(target) {
+        for e in list_dir("$target/$profile") {
+            let at = "$target/$profile/${e.name}"
+            if is_cargo_lock(e.name) { out.push(at) } else if e.kind is .Dir && !one_of(e.name, ["deps", "build", "incremental", ".fingerprint", "examples"]) {
+                for n in names(at) { if is_cargo_lock(n) { out.push("$at/$n") } }
+            }
+        }
+    }
+    move out
+}
+
+fn is_cargo_lock(name: str) -> bool { name.starts_with(".cargo") && name.ends_with("lock") }

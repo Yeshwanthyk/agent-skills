@@ -1,0 +1,176 @@
+/// TypeScript types for trace lines and variable values, from the spec's reachable states.
+namespace tla_chart
+
+struct Action { name: str, arity: u64 }
+
+struct Declared { vars: Vec<str> = [], actions: Vec<Action> = [] }
+
+/// The text of the first `<name>` element, or "".
+fn tag(xml: str, name: str) -> str {
+    let .Some(p) = cut(xml, "<$name>") else { return "" }
+    (cut(p.1, "</$name>") ?? ("", "")).0.clone()
+}
+
+/// The root module's own variables and actions, from everystate's SANY XML export: kind 3 is a variable, level 2 an action.
+fn declared(xml: str, root: str) -> Declared {
+    let own: Set<str> = Set.new()
+    let entries_ = [(cut(e, "</entry>") ?? (e.clone(), "")).0.clone() for e in xml.split("<entry>")]
+    for e in entries_ {
+        let module = tag(e, "ModuleNode")
+        if module.is_empty() || tag(module, "uniquename") != root { continue }
+        for r in module.split("<UID>") { if cut(r, "</UID>") is .Some(p) { own.insert(p.0.trim().clone()) } }
+    }
+    let out = Declared {}
+    for e in entries_ {
+        if !own.contains(tag(e, "UID").trim()) { continue }
+        let v = tag(e, "OpDeclNode")
+        if tag(v, "kind") == "3" { out.vars.push(tag(v, "uniquename")) }
+        let a = tag(e, "UserDefinedOpKind")
+        if tag(a, "level") == "2" { out.actions.push(Action { name: tag(a, "uniquename"), arity: if leading(tag(a, "arity")) is .Some(n) { n.0 } else { 0 } }) }
+    }
+    out
+}
+
+/// Names that compose actions rather than being one: the config's NEXT and each `[][N]_v` in the spec.
+fn composed(spec: str, sections: [Section]) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in sections { if s.key == "NEXT" && !s.text.is_empty() { out.push(words(s.text)[0].clone()) } }
+    for part in spec.split("[][") {
+        let name = (cut(part, "]_") ?? continue).0.trim().clone()
+        if !name.is_empty() && all_word(name) { out.push(name) }
+    }
+    out
+}
+
+fn all_word(text: str) -> bool {
+    for b in std.bytes.of_str(text) { if !is_word(b) { return false } }
+    true
+}
+
+/// Model values the config declares (`Tabs = {t1, t2}`, `Nil = Nil`).
+fn model_values(sections: [Section]) -> Vec<str> {
+    let out: Set<str> = Set.new()
+    for s in sections {
+        if s.key != "CONSTANT" && s.key != "CONSTANTS" { continue }
+        let list = words(s.text.replace("<-", " = ").replace("=", " = ").replace("{", " { ").replace("}", " } ").replace(",", " "))
+        let inside = false
+        for i in 0..list.len() {
+            let w = list[i].clone()
+            if w == "{" { inside = true } else if w == "}" { inside = false }
+            else if w != "TRUE" && w != "FALSE" && all_word(w) && !is_digit(std.bytes.of_str(w)[0]) {
+                if inside || (i >= 2 && list[i - 1] == "=" && list[i - 2] == w) { out.insert(w) }
+            }
+        }
+    }
+    let list = out.items()
+    list.sort()
+    list
+}
+
+fn texts(list: [str]) -> str { std.text.join([std.json.encode(x) for x in list], " | ") }
+
+@derive(std.Eq, Copy)
+enum Shape { Flag, Num, Text, Rec, List }
+
+fn shape(v: Value) -> Shape {
+    match v {
+        .Flag { .. } => .Flag
+        .Num { .. } => .Num
+        .Text { .. } => .Text
+        .Rec { .. } => .Rec
+        .Seq { .. } | .Group { .. } => .List
+    }
+}
+
+/// One TypeScript type covering every value given.
+fn ts_type(vals: [Value], known: [str]) -> str {
+    if vals.is_empty() { return "never" }
+    let kind = shape(vals[0])
+    for v in vals { if shape(v) != kind { return "unknown" } }
+    match kind {
+        .Flag => "boolean"
+        .Num => "number"
+        .Text => {
+            let all: Set<str> = Set.new()
+            for v in vals { all.insert(key_text(v)) }
+            let list = all.items()
+            list.sort()
+            texts(list)
+        }
+        .List => {
+            let inner: Vec<Value> = []
+            for v in vals {
+                match v {
+                    .Seq { items: xs } | .Group { items: xs } => { for x in xs { inner.push(x.clone()) } }
+                    _ => {}
+                }
+            }
+            "Array<${ts_type(inner, known)}>"
+        }
+        .Rec => {
+            let names: Set<str> = Set.new()
+            let over = true
+            let fields: Vec<Entry> = []
+            for v in vals {
+                if v is .Rec { fields: fs } {
+                    for f in fs {
+                        let k = key_text(f.key)
+                        if shape(f.key) != .Text || !one_of(known, k) { over = false }
+                        names.insert(k)
+                        fields.push(f.clone())
+                    }
+                }
+            }
+            let keys = names.items()
+            keys.sort()
+            // A function over model values: [t \in Tabs |-> ...]
+            if over { return "Partial<Record<${texts(keys)}, ${ts_type([f.value.clone() for f in fields], known)}>>" }
+            let parts = ["${std.json.encode(k)}: ${ts_type([f.value.clone() for f in fields if key_text(f.key) == k], known)}" for k in keys]
+            "{ ${std.text.join(parts, "; ")} }"
+        }
+    }
+}
+
+pub fn types(o: Opts, dir: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop } {
+    let es = everystate()?
+    let spec = absolute(o.rest[0])
+    let cfg = config_of(o, spec)
+    let sections = read_cfg(cfg)?
+    let cmd = std.sys.command(es)
+    cmd.args = ["java", "-DTLA-Library=${folder(spec)}", "tla2sany.xml.XMLExporter", base(spec)]
+    cmd.cwd = folder(spec)
+    let x = start(cmd)?
+    if !ok(x) { stop("cannot read the spec's declarations:\n${tail("${x.stdout}${x.stderr}", 25)}")? }
+    let d = declared(x.stdout, module_of(spec))
+    let skip_ = composed(read(spec)?, sections)
+    let slim = "$dir/types.cfg"
+    save(slim, cfg_text(sections, Named { deadlock: false }))?
+    let e = check(Check { es, spec: spec.clone(), cfg: slim, timeout: o.timeout, extra: ["-dump", "dot,actionlabels", "$dir/graph"] })?
+    if e.code != .Some(0) || !exists("$dir/graph.dot") { stop("cannot enumerate the reachable states (${meaning(e.code)}):\n${tail(e.out, 25)}")? }
+    let g = load("$dir/graph.dot", "", 4294967290)?
+    let known = model_values(sections)
+    let param = if known.is_empty() { "string | number" } else { texts(known) }
+    let out: Vec<str> = [
+        "// Generated by tla-chart types from ${base(spec)} and ${base(cfg)} ($ENGINE). Do not edit:",
+        "// regenerate when the spec changes. Value types are the values each variable takes in the reachable",
+        "// states at the cfg's bounds. A Step is one line of an `everystate conform` trace.",
+        "export interface State {",
+    ]
+    for v in d.vars {
+        let vals: Vec<Value> = []
+        for i in 0..g.names.len() { if g.names[i] == v { for t in g.texts[i] { vals.push(parse_value(t)) } } }
+        out.push("  $v: ${ts_type(vals, known)};")
+    }
+    out.push("}")
+    out.push("export type Step =")
+    let steps = ["  | { action: ${std.json.encode(a.name)}; params?: [${commas([param.clone() for _ in 0..a.arity])}]; state?: Partial<State> }" for a in d.actions if !one_of(skip_, a.name)]
+    out.push(if steps.is_empty() { "  never;" } else { "${std.text.join(steps, "\n")};" })
+    out.push("export type Action = Step[\"action\"];")
+    out.push("/** The first line of a trace: the initial state, with no action. */")
+    out.push("export type Initial = { action?: undefined; state: Partial<State> };")
+    if o.out.is_empty() { say(std.text.join(out, "\n")) } else {
+        save(o.out, "${std.text.join(out, "\n")}\n")?
+        std.sys.Stdio.eprintln("types: ${o.out} (${d.vars.len()} variables, ${steps.len()} actions, ${g.size} states)")
+    }
+    0
+}

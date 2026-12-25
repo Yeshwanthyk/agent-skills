@@ -25,4 +25,4 @@ Keys the user has:
 | `[` `]` | previous or next section |
 | `q` | quit |
 
-Check it the same way as the HTML: before you report it, run `python3 <viz>/scripts/viz.py check /tmp/viz/<name>.viz` and fix any errors. To see the rows yourself without a terminal, run `bun <viz>/term/main.ts <file> --dump`. Then tell the user the split is open. Report the `.viz` path too, so they can also open it as HTML.
+Check it the same way as the HTML: before you report it, run `<viz>/scripts/viz check /tmp/viz/<name>.viz` and fix any errors. To see the rows yourself without a terminal, run `bun <viz>/term/main.ts <file> --dump`. Then tell the user the split is open. Report the `.viz` path too, so they can also open it as HTML.

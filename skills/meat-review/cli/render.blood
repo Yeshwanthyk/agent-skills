@@ -1,0 +1,280 @@
+/// Draws a checked reading: as Markdown for a chat, or as one plain page for a chat frame.
+namespace meat_review
+
+pub struct View { pub reading: Reading, pub change: Change, pub sources: Map<str, Source>, pub rev: str }
+
+/// A line of an excerpt: its mark, the side it is on, and its line there.
+@derive(Copy)
+pub struct Row { pub mark: u8, pub old: bool, pub line: u64 }
+
+/// Neighbouring rows that are all shown, or all hidden for one reason (`fold` or `imports`).
+pub struct Block { pub hidden: str, pub rows: Vec<Row> }
+
+/// A kept range by its place in the reading.
+struct Range { label: str, item: u64, keep: u64 }
+
+struct Part { title: str, why: str = "", check: str = "", viz: str = "", ranges: Vec<Range> = [], findings: Vec<u64> = [] }
+
+/// Rows for a kept range: the chosen side, with the other side's lines where a hunk touches it.
+/// Mirrors M.excerpt in kvim.
+pub fn excerpt(f: File, k: Keep, limit: u64) -> Vec<Row> {
+    let old = k.side == "old"
+    let mark: u8 = if old { '-' } else { '+' }
+    let other: u8 = if old { '+' } else { '-' }
+    // Each hunk as (start here, count here, start there, count there).
+    let hs: Vec<(u64, u64, u64, u64)> = [if old { (h.a, h.an, h.b, h.bn) } else { (h.b, h.bn, h.a, h.an) } for h in f.hunks]
+    let rows: Vec<Row> = []
+    for n in k.start..std.num.min(k.end, limit) + 1 {
+        let changed = false
+        for h in hs {
+            if (h.1 > 0 && h.0 == n) || (h.1 == 0 && h.0 + 1 == n && n == k.start) {
+                for i in h.2..h.2 + h.3 { rows.push(Row { mark: other, old: !old, line: i }) }
+            }
+            if h.1 > 0 && h.0 <= n && n < h.0 + h.1 { changed = true }
+        }
+        rows.push(Row { mark: if changed { mark } else { ' ' }, old, line: n })
+        for h in hs {
+            if h.1 == 0 && h.0 == n { for i in h.2..h.2 + h.3 { rows.push(Row { mark: other, old: !old, line: i }) } }
+        }
+    }
+    rows
+}
+
+pub fn blocks(f: File, s: Source, k: Keep) -> Vec<Block> {
+    let old = k.side == "old"
+    let old_imports = import_lines(f.path, s.old)
+    let new_imports = import_lines(f.path, s.new)
+    let out: Vec<Block> = []
+    // Lines of the other side stay hidden while the fold around them is still open.
+    let folding = false
+    for r in excerpt(f, k, if old { s.old.len() } else { s.new.len() }) {
+        let folded = folding
+        if r.old == old {
+            folded = false
+            folding = false
+            for d in k.fold {
+                if d.start <= r.line && r.line <= d.end {
+                    folded = true
+                    folding = r.line < d.end
+                }
+            }
+        }
+        let is_import = if r.old { old_imports[r.line - 1] } else { new_imports[r.line - 1] }
+        let why = if folded { "fold" } else if is_import { "imports" } else { "" }
+        let n = out.len()
+        if n > 0 && out[n - 1].hidden == why { out[n - 1].rows.push(r) } else { out.push(Block { hidden: why, rows: [r] }) }
+    }
+    out
+}
+
+fn row_text(s: Source, r: Row) -> str { if r.old { s.old.line(r.line) } else { s.new.line(r.line) } }
+
+fn hidden_label(b: Block) -> str {
+    let n = b.rows.len()
+    let changed = [r.line for r in b.rows if r.mark != ' '].len()
+    "⋯ $n ${if b.hidden == "imports" { "import " } else { "" }}line${if n == 1 { "" } else { "s" }}${if changed > 0 { " ($changed changed)" } else { "" }}"
+}
+
+/// Changed lines the reading shows, and all there are.
+pub fn visible(r: Reading, c: Change, sources: Map<str, Source>) -> (u64, u64) {
+    let shown: Set<str> = Set.new()
+    for item in r.files {
+        let .Some(i) = file_index(c, item.path) else { continue }
+        let .Some(s) = sources.get_view(item.path) else { continue }
+        for k in item.keep {
+            for b in blocks(c.files[i], s, k) {
+                if !b.hidden.is_empty() { continue }
+                for w in b.rows { if w.mark != ' ' { shown.insert("${item.path}:${w.old}:${w.line}") } }
+            }
+        }
+    }
+    let total: u64 = 0
+    for f in c.files { total += f.added + f.removed }
+    (shown.len(), total)
+}
+
+/// Kept files in reading order: by the first step each serves, or as listed when there are no steps.
+fn read_order(r: Reading) -> Vec<u64> {
+    let out: Vec<(u64, u64)> = []
+    for i in 0..r.files.len() {
+        let first: u64 = 1u64 << 32
+        for k in r.files[i].keep { first = std.num.min(first, k.step) }
+        if !r.files[i].keep.is_empty() { out.push((if r.steps.is_empty() { 0 } else { first }, i)) }
+    }
+    out.sort_by_key(|p| p.0)
+    [p.1 for p in out]
+}
+
+/// The step a finding belongs to: the one showing its line, else the first showing its file.
+fn part_of(parts: [Part], r: Reading, x: Finding) -> Option<u64> {
+    let near: Option<u64> = .None
+    for i in 0..parts.len() {
+        for g in parts[i].ranges {
+            let item = r.files[g.item]
+            if item.path != x.file { continue }
+            let k = item.keep[g.keep]
+            if k.side == x.side && k.start <= x.line && x.line <= k.end { return .Some(i) }
+            if near.is_none() { near = .Some(i) }
+        }
+    }
+    near
+}
+
+/// The walk: every step with its ranges and findings, and the findings that fit none.
+fn walk(r: Reading) -> (Vec<Part>, Vec<u64>) {
+    let order = read_order(r)
+    let parts: Vec<Part> = []
+    if r.steps.is_empty() {
+        for i in order {
+            let ranges = [Range { label: "", item: i, keep: j } for j in 0..r.files[i].keep.len()]
+            parts.push(Part { title: base_name(r.files[i].path), why: r.files[i].reason.clone(), ranges })
+        }
+    }
+    for n in 0..r.steps.len() {
+        let s = r.steps[n]
+        let ranges: Vec<Range> = []
+        for i in order {
+            for j in 0..r.files[i].keep.len() { if r.files[i].keep[j].step == n + 1 { ranges.push(Range { label: "", item: i, keep: j }) } }
+        }
+        parts.push(Part { title: s.title.clone(), why: s.why.clone(), check: s.check.clone(), viz: s.viz.clone(), ranges })
+    }
+    for n in 0..parts.len() { for j in 0..parts[n].ranges.len() { parts[n].ranges[j].label = "s${n + 1}.${j + 1}" } }
+    // Findings follow the reading order, then the file, then the line.
+    let sorted: Vec<(u64, u64, u64)> = []
+    for i in 0..r.findings.len() {
+        let rank = order.len()
+        for n in 0..order.len() { if r.files[order[n]].path == r.findings[i].file { rank = n } }
+        sorted.push((rank, r.findings[i].line, i))
+    }
+    sorted.sort_by_key(|p| p.1)
+    sorted.sort_by(|p, q| std.text.cmp(r.findings[p.2].file, r.findings[q.2].file))
+    sorted.sort_by_key(|p| p.0)
+    let loose: Vec<u64> = []
+    for p in sorted {
+        if part_of(parts, r, r.findings[p.2]) is .Some(i) { parts[i].findings.push(p.2) } else { loose.push(p.2) }
+    }
+    (parts, loose)
+}
+
+fn sign(severity: str) -> str {
+    match severity {
+        "risk" => "!"
+        "question" => "?"
+        _ => "·"
+    }
+}
+
+fn place(x: Finding) -> str { "${base_name(x.file)}:${x.line}${if x.side == "old" { " (old)" } else { "" }}" }
+
+fn finding_md(x: Finding) -> str {
+    let title = if x.title.is_empty() { "" } else { "**${x.title}** " }
+    "- `${x.id}` ${sign(x.severity)} ${x.severity} `${place(x)}` $title${x.text}\n"
+}
+
+fn where_md(item: Item, k: Keep) -> str { "${item.path}:${k.start}-${k.end}" }
+
+fn note_md(k: Keep) -> str { if k.note.is_empty() { "" } else { " — ${k.note}" } }
+
+/// The lines of one range's diff block.
+fn body_md(v: View, g: Range) -> Vec<str> {
+    let item = v.reading.files[g.item]
+    let out: Vec<str> = []
+    let .Some(i) = file_index(v.change, item.path) else { return out }
+    let .Some(s) = v.sources.get_view(item.path) else { return out }
+    for b in blocks(v.change.files[i], s, item.keep[g.keep]) {
+        if b.hidden.is_empty() { for r in b.rows { out.push("${std.text.from_utf8_lossy([r.mark])} ${row_text(s, r)}") } }
+        else { out.push("  ${hidden_label(b)}") }
+    }
+    out
+}
+
+fn range_md(v: View, g: Range, body: Vec<str>) -> str {
+    let item = v.reading.files[g.item]
+    let k = item.keep[g.keep]
+    // A fence longer than any run of backticks in the code keeps the block closed.
+    let fence = "```"
+    for l in body { while l.contains(fence) { fence.push("`") } }
+    "`${g.label}` **${where_md(item, k)}**${if k.side == "old" { " (old)" } else { "" }}${note_md(k)}\n${fence}diff\n${std.text.join(body, "\n")}\n$fence\n\n"
+}
+
+fn heading(v: View) -> str {
+    let r = v.reading
+    let (shown, total) = visible(r, v.change, v.sources)
+    let kept = read_order(r).len()
+    "`${if v.rev.is_empty() { "working changes" } else { v.rev.clone() }}` · tier ${r.tier} · showing $shown of $total changed lines in $kept of ${v.change.files.len()} files"
+}
+
+fn count(r: Reading, verdict: str) -> u64 { [t.line for t in r.tests if t.verdict == verdict].len() }
+
+/// Files without kept ranges, and files the reading does not list.
+fn skimmed(v: View) -> Vec<str> {
+    let out: Vec<str> = ["`${i.path}` ${i.verdict}" for i in v.reading.files if i.keep.is_empty()]
+    let listed: Vec<str> = [i.path.clone() for i in v.reading.files]
+    for f in v.change.files { if !listed.contains(f.path) { out.push("`${f.path}` not covered") } }
+    out
+}
+
+/// One step or one range, by id.
+fn only_md(v: View, parts: [Part], id: str) -> str fails { Stop } {
+    let out = ""
+    for i in 0..parts.len() {
+        let whole = id == "s${i + 1}"
+        if whole { out.push(step_md(v, parts, i)) }
+        for g in parts[i].ranges { if whole || g.label == id { out.push(range_md(v, g, body_md(v, g))) } }
+    }
+    if out.is_empty() { stop("no step or range $id in this reading")? }
+    out.trim_end().clone()
+}
+
+fn step_md(v: View, parts: [Part], i: u64) -> str {
+    let p = parts[i]
+    let out = if parts.len() > 1 { "### ${i + 1} of ${parts.len()} · ${p.title}\n" } else { "### ${p.title}\n" }
+    if !p.why.is_empty() { out.push("${p.why}\n") }
+    if !p.check.is_empty() { out.push("**Check:** ${p.check}\n") }
+    for x in p.findings { out.push(finding_md(v.reading.findings[x])) }
+    out.push("\n")
+    out
+}
+
+/// The review as chat Markdown. Each step shows its first range; the rest share `max_code` lines.
+pub fn markdown(v: View, only: str, max_code: u64) -> str fails { Stop } {
+    let r = v.reading
+    let (parts, loose) = walk(r)
+    if !only.is_empty() { return only_md(v, parts, only)? }
+    let out = "**Reading** · ${heading(v)}\n\n${r.summary.trim()}\n\n"
+    let left = max_code
+    for p in parts { if !p.ranges.is_empty() { left -= std.num.min(left, body_md(v, p.ranges[0]).len()) } }
+    let held: Vec<str> = []
+    let first_held = ""
+    for i in 0..parts.len() {
+        out.push(step_md(v, parts, i))
+        for n in 0..parts[i].ranges.len() {
+            let g = parts[i].ranges[n]
+            let body = body_md(v, g)
+            if n > 0 {
+                if body.len() > left {
+                    let item = r.files[g.item]
+                    if held.is_empty() { first_held = g.label.clone() }
+                    held.push("- `${g.label}` ${where_md(item, item.keep[g.keep])}${note_md(item.keep[g.keep])}\n")
+                    continue
+                }
+                left -= body.len()
+            }
+            out.push(range_md(v, g, body))
+        }
+    }
+    if !loose.is_empty() {
+        out.push("**Other findings**\n")
+        for x in loose { out.push(finding_md(r.findings[x])) }
+        out.push("\n")
+    }
+    if !r.tests.is_empty() {
+        out.push("**Tests** · ${count(r, "real")} real, ${count(r, "weak")} weak, ${count(r, "fake")} fake\n")
+        for t in r.tests { if t.verdict != "real" { out.push("- ${t.verdict} `${base_name(t.file)}:${t.line}` ${t.name} — ${t.why}\n") } }
+        out.push("\n")
+    }
+    if !held.is_empty() { out.push("**Not shown** (say `show $first_held`):\n${std.text.join(held, "")}\n") }
+    let rest = skimmed(v)
+    if !rest.is_empty() { out.push("**Skimmed:** ${std.text.join(rest, ", ")}\n") }
+    out.trim_end().clone()
+}

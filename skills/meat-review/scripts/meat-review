@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Runs the meat-review CLI (../cli), building it with Blood the first time and after a source change.
+set -euo pipefail
+self=$(readlink -f "${BASH_SOURCE[0]}")
+skill=${self%/scripts/*} name=meat-review pkg=meat_review
+cache=${XDG_CACHE_HOME:-$HOME/.cache}/agent-skills
+key=$(cat "$skill"/cli/*.blood | cksum); bin=$cache/$name-${key%% *}
+if [ ! -x "$bin" ]; then (
+  PATH=$PATH:$HOME/.blood/bin
+  command -v blood >/dev/null || { echo "$name needs Blood to build once: https://github.com/anomalyco/blood" >&2; exit 127; }
+  # Several first runs may build at once, so each works in its own folder and moves the result into place.
+  mkdir -p "$cache"; tmp=$(mktemp -d "$cache/build.XXXXXX"); trap 'rm -rf "$tmp"' EXIT
+  cd "$skill/cli"; blood --db "$tmp/db" build "$pkg.main" --release -o "$tmp/out" >&2
+  mv "$tmp/out" "$bin"
+  find "$cache" -maxdepth 1 -type f -name "$name-*" ! -name "${bin##*/}" -mtime +7 -delete
+) fi
+# git names files from the repository's top folder, so run there.
+FROM_DIR=$PWD; top=$(git rev-parse --show-toplevel 2>/dev/null) && cd "$top"
+FROM_DIR=$FROM_DIR SKILL_DIR=$skill exec "$bin" "$@"

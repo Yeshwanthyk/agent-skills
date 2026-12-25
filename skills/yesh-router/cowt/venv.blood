@@ -1,0 +1,121 @@
+/// Points a copied Python virtual environment at the checkout it now lives in.
+/// Installers write absolute paths into scripts, activate files and editable installs; left alone, a copy runs the
+/// donor's code, and `uv sync` does not notice.
+namespace cowt_cli
+
+const TEXT_LIMIT: u64 = 1 << 20
+/// The shortest `#!` line limit still in use (older Linux kernels); macOS allows 512.
+const SHEBANG_LIMIT: u64 = 127
+
+/// One path to replace wherever it appears whole.
+pub struct Move {
+    pub from: str,
+    pub to: str,
+}
+
+/// Letters, digits and `._-`: what may continue a file name.
+pub fn is_name_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-'
+}
+
+fn in_name(b: u8) -> bool { is_name_byte(b) || b >= 128 }
+
+fn add(mut out: Vec<u8>, bytes: [u8]) { for b in bytes { out.push(b) } }
+
+/// `text` with every whole-path match replaced, or `.None` when nothing matches. Give longer paths first.
+pub fn retarget(text: [u8], moves: [Move]) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let (at, kept) = (0u64, 0u64)
+    while at < text.len() {
+        let next = std.bytes.find_byte(text, at, text.len(), '/')
+        if next == text.len() { break }
+        at = next + 1
+        if next > 0 && in_name(text[next - 1]) { continue }
+        for m in moves {
+            let from = std.bytes.of_str(m.from)
+            let end = next + from.len()
+            if end > text.len() || text[next..end] != from || (end < text.len() && in_name(text[end])) { continue }
+            add(mut out, text[kept..next])
+            add(mut out, std.bytes.of_str(m.to))
+            at = end
+            kept = end
+            break
+        }
+    }
+    if kept == 0 { return .None }
+    add(mut out, text[kept..text.len()])
+    .Some(move out)
+}
+
+/// The same script started through /bin/sh when its `#!` line is too long for the kernel or has a space in the path.
+pub fn portable_shebang(script: Vec<u8>, tree: str) -> Vec<u8> {
+    let text = std.bytes.to_str(script) ?? ""
+    if !text.starts_with("#!$tree/") { return script.clone() }
+    let (line, rest) = cut(text, "\n")
+    if line.len() <= SHEBANG_LIMIT && !tree.contains(" ") { return script.clone() }
+    let (tail, args) = cut(line[2 + tree.len()..line.len()].clone(), " ")
+    let gap = if args == "" { "" } else { " " }
+    let new = "#!/bin/sh\n'''exec' '$tree$tail'$gap$args \"$$0\" \"$$@\"\n' '''\n$rest"
+    [b for b in std.bytes.of_str(new)]
+}
+
+/// The path the environment says it lives at, from bin/activate.
+pub fn recorded_home(activate: str) -> Option<str> {
+    for line in activate.lines() {
+        let (key, value) = cut(line.trim().clone(), "=")
+        if key != "VIRTUAL_ENV" && key != "export VIRTUAL_ENV" { continue }
+        let v = value.trim_matches("'\"")
+        if v.starts_with("/") { return .Some(v.clone()) }
+    }
+    .None
+}
+
+fn moves_for(activate: str, j: Job) -> Vec<Move> {
+    let out: Vec<Move> = [Move { from: j.donor.clone(), to: j.tree.clone() }]
+    // A donor that was itself copied without repair still names the checkout it came from.
+    if recorded_home(activate) is .Some(home) && home != "${j.donor}/${j.rel}" {
+        if home.ends_with("/${j.rel}") && home.len() > j.rel.len() + 1 {
+            out.push(Move { from: home[0..home.len() - j.rel.len() - 1].clone(), to: j.tree.clone() })
+        }
+        out.push(Move { from: home.clone(), to: "${j.tree}/${j.rel}" })
+    }
+    out.sort_by({ a, b => b.from.len().cmp(a.from.len()) })
+    move out
+}
+
+fn text_files(venv: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = ["$venv/pyvenv.cfg"]
+    for n in names("$venv/bin") { out.push("$venv/bin/$n") }
+    for py in names("$venv/lib") {
+        let site = "$venv/lib/$py/site-packages"
+        for n in names(site) {
+            // Editable installs live in top-level .pth, .egg-link and import-hook files.
+            if n.ends_with(".pth") || n.ends_with(".py") || n.ends_with(".egg-link") { out.push("$site/$n") }
+            if n.ends_with(".dist-info") { out.push("$site/$n/direct_url.json") }
+        }
+    }
+    move out
+}
+
+/// Repairs the staged copy of an environment.
+pub fn repair(j: Job) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if j.tree.contains("'") { fail std.sys.IoError { kind: .Invalid, path: j.tree.clone() } }
+    let activate = read_or_none("${j.stage}/bin/activate") ?? []
+    let moves = moves_for(std.bytes.to_str(activate) ?? "", j)
+    for path in text_files(j.stage) {
+        let found = try std.sys.Fs.lstat(path)
+        let .Ok(st) = found else { continue }
+        if st.kind is .Symlink {
+            let target = std.sys.Fs.read_link(path)?
+            if retarget(std.bytes.of_str(target), moves) is .Some(new) {
+                std.sys.Fs.remove(path)?
+                std.sys.Fs.symlink(std.bytes.to_str(new) ?? target, path)?
+            }
+            continue
+        }
+        if !(st.kind is .File) || st.len > TEXT_LIMIT { continue }
+        let old = std.sys.Fs.read(path)?
+        if old.contains(0) { continue }
+        if retarget(old, moves) is .Some(new) { std.sys.Fs.write(path, portable_shebang(new, j.tree))? }
+    }
+}

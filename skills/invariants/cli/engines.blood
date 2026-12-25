@@ -1,0 +1,202 @@
+/// The two pinned checkers: where they are cached, how they are built or fetched, and how they are run.
+namespace tla_chart
+
+const ES_REPO: str = "https://github.com/mattzcarey/everystate"
+const ES_COMMIT: str = "2ac4793c49a5c90adf77b3951b0ef61733040488"
+const ES_VERSION: str = "0.4.14"
+pub const ENGINE: str = "everystate 0.4.14 (2ac4793)"
+pub const SPOCK_ENGINE: str = "spock 0.20.0"
+const SPOCK_RELEASE: str = "https://github.com/leostera/spock/releases/download/v0.20.0"
+
+/// `uname -sm`, the release archive, its SHA-256.
+const SPOCK_ASSETS: [[str; 3]; 5] = [
+    ["Darwin arm64", "spock-aarch64-apple-darwin.tar.gz", "3de22befdc92687bcd90a7bc61b884babae7e89f07fba2b0e5b7a50f7125d84b"],
+    ["Darwin x86_64", "spock-x86_64-apple-darwin.tar.gz", "3a9839ef5301e7b1cee0e3086492eef687cde2a7380cf34c754323db06cae3bd"],
+    ["Linux aarch64", "spock-aarch64-unknown-linux-musl.tar.gz", "910fc671e42103ea1623d83df58a1ee0df08b1677aef2236a6e3f6d60daf9fc0"],
+    ["Linux arm64", "spock-aarch64-unknown-linux-musl.tar.gz", "910fc671e42103ea1623d83df58a1ee0df08b1677aef2236a6e3f6d60daf9fc0"],
+    ["Linux x86_64", "spock-x86_64-unknown-linux-musl.tar.gz", "1a340d6e62b2861c67018a0dba00c7e1afe1aaca6a65d5e81927e3b14e1d0151"],
+]
+
+fn setup_needed(what: str, fix: str) fails { Stop } {
+    fail Stop {
+        msg: "SETUP NEEDED: $what\n  fix: $fix\n  agent: tell the user what is missing and ask whether to set it up for them; run the fix only after they say yes, then rerun this command."
+        code: 3
+    }
+}
+
+/// The absolute path of an executable, given by name or by path.
+fn which(name: str) -> Option<str> needs { std.sys.Env, std.sys.Process } fails { Stop } {
+    let o = run("/bin/sh", ["-c", "command -v -- \"$$1\"", "sh", name.clone()])?
+    let path = o.stdout.trim().clone()
+    if !ok(o) || path.is_empty() { return .None }
+    .Some(absolute(path))
+}
+
+fn cache_dir(tail: str) -> str needs { std.sys.Env } {
+    let set = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
+    if !set.is_empty() { return "$set/$tail" }
+    "${std.sys.Env.var("HOME") ?? "."}/.cache/$tail"
+}
+
+fn reports(binary: str, version: str) -> bool needs { std.sys.Process } fails { Stop } {
+    let o = run(binary, ["--version"])?
+    ok(o) && o.stdout.trim() == version
+}
+
+fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+fn one_line(text: str) -> str { tail(text, 1) }
+
+/// Runs a build step in `dir`.
+fn step(dir: str, move args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { Stop } {
+    let cmd = std.sys.command(args[0])
+    cmd.args = args[1..args.len()].to_vec()
+    cmd.cwd = dir.clone()
+    start(cmd)?
+}
+
+/// The pinned everystate binary: $EVERYSTATE, or a build of the pinned commit cached under ~/.cache/everystate.
+pub fn everystate() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop } {
+    let own = std.sys.Env.var("EVERYSTATE") ?? ""
+    if !own.is_empty() {
+        if which(own)? is .Some(path) { if reports(path, "everystate $ES_VERSION")? { return path } }
+        setup_needed("EVERYSTATE must point to everystate $ES_VERSION.", "unset EVERYSTATE to build the pinned release, or point it to the matching executable")?
+    }
+    let cache = cache_dir("everystate/${ES_COMMIT[0..12]}")
+    let binary = "$cache/everystate"
+    if exists(binary) { return binary }
+    let short = ES_COMMIT[0..7].clone()
+    let built = "is not installed; everystate $short is built from source once."
+    if which("git")? is .None {
+        let mac = exists("/System/Library")
+        setup_needed("`git` $built", if mac { "xcode-select --install" } else { "sudo apt-get install -y git" })?
+    }
+    if which("cargo")? is .None {
+        setup_needed("`cargo` $built", "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh   (or https://rustup.rs)")?
+    }
+    let src = "$cache/src"
+    run("/bin/sh", ["-c", "rm -rf -- \"$$1\" && mkdir -p -- \"$$1\"", "sh", src.clone()])?
+    std.sys.Stdio.eprintln("building everystate $short -> $binary (once, about a minute)")
+    step(src, ["git", "init", "-q"])?
+    let got = step(src, ["git", "fetch", "-q", "--depth", "1", ES_REPO, ES_COMMIT])?
+    if !ok(got) {
+        setup_needed("cannot fetch $ES_REPO at $short (${one_line(got.stderr)}); offline, or GitHub is blocked.", "rerun where there is network, or build that commit yourself and set EVERYSTATE=/path/to/everystate")?
+    }
+    let made = step(src, ["/bin/sh", "-c", "git checkout -q FETCH_HEAD && cargo build --release --locked --quiet && mv target/release/everystate ../everystate && rm -rf ../src"])?
+    if !ok(made) { stop("everystate build failed:\n${tail(made.stderr, 25)}")? }
+    binary
+}
+
+fn hex(bytes: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for b in bytes {
+        let hi = (b >> 4).to_u64()
+        let lo = (b & 15).to_u64()
+        out.push(digits[hi..hi + 1])
+        out.push(digits[lo..lo + 1])
+    }
+    out
+}
+
+fn sha256_of(path: str) -> str needs { std.sys.Fs } fails { Stop } {
+    try { hex(std.crypto.sha256(std.sys.Fs.read(path)?)) } catch {
+        std.sys.IoError { .. } => { fail Stop { msg: "$path: cannot read file" } }
+    }
+}
+
+/// The pinned spock binary: $SPOCK, the cached release, PATH, or a verified download.
+pub fn spock() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop } {
+    let own = std.sys.Env.var("SPOCK") ?? ""
+    if !own.is_empty() {
+        if which(own)? is .Some(path) { if reports(path, SPOCK_ENGINE)? { return path } }
+        setup_needed("SPOCK must point to $SPOCK_ENGINE.", "unset SPOCK to fetch the pinned release, or point it to the matching executable")?
+    }
+    let cache = cache_dir("spock/v0.20.0")
+    let binary = "$cache/spock"
+    if exists(binary) { return binary }
+    if which("spock")? is .Some(path) { if reports(path, SPOCK_ENGINE)? { return path } }
+    let host = run("/usr/bin/uname", ["-sm"])?.stdout.trim().clone()
+    let asset = ""
+    let want = ""
+    for row in SPOCK_ASSETS {
+        if row[0] == host {
+            asset = row[1].clone()
+            want = row[2].clone()
+        }
+    }
+    if asset.is_empty() {
+        setup_needed("no prebuilt $SPOCK_ENGINE archive for $host.", "build spock v0.20.0 from https://github.com/leostera/spock and set SPOCK=/path/to/spock")?
+    }
+    let url = "$SPOCK_RELEASE/$asset"
+    let work = "$cache/part"
+    let archive = "$work/$asset"
+    run("/bin/sh", ["-c", "PATH=$$PATH:/usr/bin:/bin; rm -rf -- \"$$1\" && mkdir -p -- \"$$1\"", "sh", work.clone()])?
+    std.sys.Stdio.eprintln("downloading $SPOCK_ENGINE -> $binary (once)")
+    let got = run("/usr/bin/curl", ["-fsSL", "--connect-timeout", "30", "--speed-limit", "1", "--speed-time", "30", "-o", archive.clone(), url.clone()])?
+    if !ok(got) {
+        setup_needed("cannot download $url (${one_line(got.stderr)}); offline, or GitHub is blocked.", "rerun where there is network, or install $SPOCK_ENGINE and set SPOCK=/path/to/spock")?
+    }
+    let sum = sha256_of(archive)?
+    if sum != want { stop("spock archive checksum mismatch for $asset: got $sum, want $want")? }
+    let unpack = "PATH=$$PATH:/usr/bin:/bin; cd \"$$1\" && tar -xzf \"$$2\" && found=$$(find . -type f -name spock | head -1) && [ -n \"$$found\" ] && chmod 755 \"$$found\" && mv \"$$found\" ../spock && rm -rf \"$$1\""
+    if !ok(run("/bin/sh", ["-c", unpack, "sh", work, asset.clone()])?) { stop("spock not found inside $asset")? }
+    binary
+}
+
+/// How a checker ended. `code` is `.None` when it ran out of time.
+pub struct Ended { pub code: Option<u8>, pub out: str, pub ms: u64 }
+
+pub fn secs(ms: u64) -> str {
+    let frac = "${ms % 1000}"
+    "${ms / 1000}.${"0".repeat(3 - frac.len())}$frac"
+}
+
+pub fn code_text(code: Option<u8>) -> str { if code is .Some(c) { "exit $c" } else { "timed out" } }
+
+pub fn ended(o: std.sys.Output) -> Ended {
+    let code: Option<u8> = match o.status {
+        .Code { code } => .Some(code)
+        .Signal { number } => if o.timed_out { .None } else { .Some(number.wrapping_add(128)) }
+        .Unknown => .Some(255)
+    }
+    Ended { code, out: "${o.stdout}${o.stderr}", ms: o.elapsed_ms }
+}
+
+/// One model check. `lib` adds a module folder, which only everystate's TLC-compatible form accepts.
+pub struct Check { pub es: str, pub spec: str, pub cfg: str, pub timeout: u64, pub lib: str = "", pub extra: Vec<str> = [] }
+
+pub fn check(c: Check) -> Ended needs { std.sys.Process } fails { Stop } {
+    let args: Vec<str> = if c.lib.is_empty() { [] } else { ["java", "-DTLA-Library=${c.lib}", "tlc2.TLC"] }
+    args.push("-config")
+    args.push(c.cfg.clone())
+    for x in c.extra { args.push(x.clone()) }
+    args.push(base(c.spec))
+    let cmd = std.sys.command(c.es)
+    cmd.args = args
+    cmd.cwd = folder(c.spec)
+    cmd.timeout_ns = c.timeout * 1000000000
+    ended(start(cmd)?)
+}
+
+/// What an exit code of everystate means.
+pub fn meaning(code: Option<u8>) -> str {
+    let .Some(c) = code else { return "timed out" }
+    match c {
+        0 => "clean"
+        10 => "assumption violated"
+        11 => "deadlock"
+        12 => "invariant violated"
+        13 => "temporal property violated"
+        14 => "assertion failed"
+        75 => "spec evaluation failed"
+        76 => "invariant evaluation failed"
+        77 => "temporal evaluation failed"
+        150 => "spec parse error"
+        151 => "config parse error"
+        152 => "state space too large"
+        153 => "system error"
+        255 => "error"
+        _ => "exit $c"
+    }
+}

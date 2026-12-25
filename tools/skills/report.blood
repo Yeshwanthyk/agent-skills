@@ -1,0 +1,172 @@
+/// Reads saved eval runs: the text report, the comparison of two runs, and the HTML page.
+namespace skills_tool
+
+/// A run by path or by name under `eval/results`; the latest when none is given.
+pub fn run_dir(name: str) -> str needs { std.sys.Env, std.sys.Fs } fails { Stop } {
+    let results = "${eval_dir()}/results"
+    if name != "" {
+        if name.starts_with("/") || is_dir(full(name)) { return full(name) }
+        if !is_dir("$results/$name") { stop("no run named $name in eval/results")? }
+        return "$results/$name"
+    }
+    let runs: Vec<str> = [n.clone() for n in names_in(results) if n.starts_with("2") && is_file("$results/$n/meta.json")]
+    if runs.is_empty() { stop("no runs in eval/results")? }
+    "$results/${runs[runs.len() - 1]}"
+}
+
+fn playbooks(o: Outcome) -> Vec<str> { [stem(f) for f in o.skill_files_read if f.contains("/playbooks/")] }
+
+fn picked(o: Outcome) -> Vec<str> { [s.clone() for s in o.skills_used if s != ROUTER] }
+
+fn cost(o: Outcome) -> f64 { if o.metrics is .Some(m) { m.cost_usd ?? 0.0 } else { 0.0 } }
+
+/// Passed, graded and outage counts.
+fn tally(all: Vec<Outcome>) -> (u64, u64, u64) {
+    let (passed, graded, infra): (u64, u64, u64) = (0, 0, 0)
+    for o in all {
+        if o.infra { infra += 1 } else {
+            graded += 1
+            if o.passed { passed += 1 }
+        }
+    }
+    (passed, graded, infra)
+}
+
+pub fn report(dir: str) -> str needs { std.sys.Fs } fails { Stop } {
+    let meta = meta_of(dir)?
+    let all = outcomes(dir)?
+    let models: Vec<str> = []
+    let files: Vec<str> = []
+    let total = 0.0
+    for o in all {
+        if o.metrics is .Some(m) { if m.model is .Some(name) { if name != "" { add_new(mut models, name) } } }
+        add_new(mut files, o.file)
+        total += cost(o)
+    }
+    models.sort()
+    files.sort()
+    let model = if meta.model != "" { meta.model.clone() } else if models.is_empty() { "default" } else { joined(models, ",") }
+    let out = "${leaf(dir)}  harness=${meta.harness} model=$model skills=${meta.skills_hash}${if meta.repo_dirty { " (dirty)" } else { "" }} rev=${meta.repo_rev}\n"
+    for file in files {
+        let group: Vec<Outcome> = [o.clone() for o in all if o.file == file]
+        let (passed, graded, infra) = tally(group)
+        out.push("\n$file: $passed/$graded${if infra > 0 { "  ($infra infra errors)" } else { "" }}\n")
+        for o in group {
+            let mark = if o.infra { "INFRA" } else if o.passed { "PASS" } else { "FAIL" }
+            let used = joined(picked(o), ",")
+            let notes = joined(playbooks(o), ",")
+            out.push("  $mark  ${pad(o.id, 34)} [${o.activation}] used: ${if used == "" { "-" } else { used }}${if notes == "" { "" } else { " playbooks: $notes" }}\n")
+            for v in o.checks { if !v.passed { out.push("          x ${v.name}: ${v.detail}\n") } }
+        }
+    }
+    let (passed, graded, infra) = tally(all)
+    out.push("\ntotal $passed/$graded  cost $$${std.text.fmt_f64_fixed(total, 2)}\n")
+    if infra > 0 {
+        let again: Vec<str> = []
+        for o in all { if o.infra { add_new(mut again, before(o.id, "#")) } }
+        again.sort()
+        out.push("$infra infra errors (not graded); rerun: --only ${joined(again, " ")}\n")
+    }
+    out
+}
+
+fn passed_in(all: Vec<Outcome>, id: str) -> Option<bool> {
+    for o in all { if o.id == id { return .Some(o.passed) } }
+    .None
+}
+
+pub fn compare(base: str, head: str) -> str needs { std.sys.Fs } fails { Stop } {
+    let a = outcomes(base)?
+    let b = outcomes(head)?
+    let ids: Vec<str> = [o.id.clone() for o in a]
+    for o in b { add_new(mut ids, o.id) }
+    ids.sort()
+    let out = "base ${leaf(base)}\nhead ${leaf(head)}\n\n"
+    let changed: u64 = 0
+    for id in ids {
+        let was = passed_in(a, id)
+        let now = passed_in(b, id)
+        if was == now { continue }
+        changed += 1
+        let label = if was is .None || now is .None { "NEW/GONE" } else if now ?? false { "FIXED" } else { "BROKE" }
+        out.push("  ${pad(label, 8)} $id\n")
+    }
+    let sums: Vec<str> = []
+    for all in [a, b] {
+        let n: u64 = 0
+        for o in all { if o.passed { n += 1 } }
+        sums.push("$n/${all.len()}")
+    }
+    "$out\n$changed changed   base ${sums[0]}   head ${sums[1]}\nSingle trials are noisy: rerun changed cases with --repeat before trusting a flip.\n"
+}
+
+fn safe(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#x27;") }
+
+fn timeline(t: Transcript) -> str {
+    let out = ""
+    for e in t.events {
+        let (class, label) = match e.did {
+            .Skill => ("skill", "load")
+            .Read => ("read", "read")
+            .Edit => ("edit", "edit")
+            .Shell => ("shell", "sh")
+            .Delegate => ("delegate", "agent")
+            .Tool => ("tool", "tool")
+        }
+        let text = if e.detail != "" { e.detail.clone() } else { e.name.clone() }
+        out.push("<li class=\"k-$class\"><b>$label</b> <code>${safe(first_chars(text, 240))}</code></li>")
+    }
+    if out == "" { "<li>no transcript</li>" } else { out }
+}
+
+fn trial(o: Outcome, t: Transcript, asked: str, run: str) -> str {
+    let methods = picked(o)
+    for p in playbooks(o) { methods.push(p.clone()) }
+    let state = if o.infra { "infra" } else if o.passed { "pass" } else { "fail" }
+    let prompt = if o.activation == "router" { "$PREFIX$asked" } else { asked.clone() }
+    let answer = if o.final_text == "" && o.tier == "route" { "(stopped at the routing turn cap before a final answer)" } else { o.final_text.clone() }
+    let checks = ""
+    for v in o.checks { checks.push("<li class=\"${if v.passed { "ok" } else { "bad" }}\">${safe(v.name)}: ${safe(if v.detail == "" { "ok" } else { v.detail.clone() })}</li>") }
+    let took = "?"
+    if o.metrics is .Some(m) { if m.duration_s is .Some(s) { took = "$s" } }
+    let query = safe(std.text.lower("${o.id} $prompt ${joined(methods, " ")}"))
+    let edits = if o.edits.is_empty() { "none" } else { joined(o.edits, ", ") }
+    let label = if cut(run, "-") is .Some(p) { if cut(p.1, "-") is .Some(q) { q.1.clone() } else { p.1.clone() } } else { run.clone() }
+    let lines: Vec<str> = [
+        "<details class=\"t $state\" data-state=\"$state\" data-q=\"$query\">",
+        "<summary><span class=\"badge $state\">${std.text.upper(state)}</span> <b>${safe(o.id)}</b>",
+        "<span class=\"picked\">${if methods.is_empty() { "no method" } else { safe(joined(methods, ", ")) }}</span>",
+        "<span class=\"meta\">${took}s · $$${std.text.fmt_f64_fixed(cost(o), 2)} · ${t.events.len()} events · ${safe(label)}</span></summary>",
+        "<p class=\"prompt\">${safe(prompt)}</p>",
+        "<div class=\"cols\"><div><h4>Timeline</h4><ol class=\"steps\">${timeline(t)}</ol></div>",
+        "<div><h4>Checks</h4><ul class=\"checks\">$checks</ul>",
+        "<h4>Edits</h4><p>${safe(edits)}</p>",
+        "<h4>Final answer</h4><pre>${safe(answer)}</pre></div></div></details>",
+    ]
+    joined(lines, "\n")
+}
+
+/// Writes the page of runs: prompts, picks, timelines, checks and answers.
+pub fn view(dirs: Vec<str>, out: str) needs { std.sys.Env, std.sys.Fs } fails { Stop } {
+    let prompts: Map<str, str> = Map.new()
+    for c in all_cases()? { prompts.insert(c.id.clone(), c.prompt.clone()) }
+    let page = read("${repo()}/tools/skills/view.html")?
+    let parts: Vec<str> = []
+    let every: Vec<Outcome> = []
+    for dir in dirs {
+        let meta = meta_of(dir)?
+        let known = known_skills(meta.skills_source)
+        let all = outcomes(dir)?
+        all.sort_by { a, b => a.file.cmp(b.file).then(a.id.cmp(b.id)) }
+        for o in all {
+            let log = "$dir/${o.id}/transcript.jsonl"
+            let t = if is_file(log) { transcript(meta.harness, read(log)?, known) } else { Transcript {} }
+            parts.push(trial(o, t, prompts.lookup(before(o.id, "#")) ?? "", leaf(dir)))
+            every.push(o.clone())
+        }
+    }
+    let (passed, graded, infra) = tally(every)
+    let names: Vec<str> = [leaf(d) for d in dirs]
+    let summary = "$passed/$graded passed${if infra > 0 { " · $infra infra errors" } else { "" }}"
+    write(out, page.replace("{{TITLE}}", safe(joined(names, ", "))).replace("{{SUMMARY}}", summary).replace("{{TRIALS}}", joined(parts, "\n")))?
+}

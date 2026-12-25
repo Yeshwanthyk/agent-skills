@@ -1,0 +1,94 @@
+/// OpenCode keeps sessions in one SQLite file. A query turns a session into the lines a pi log would hold,
+/// so nothing past this file knows the difference.
+namespace recap_cli
+
+const DB: str = "opencode/opencode.db"
+
+/// `$ID` is replaced by a checked session ID.
+/// Newer sessions keep parts in their own table; ones carried over from before keep them inside the message.
+const QUERY: str = r#"
+with s as (select id, directory dir from session_v2 where id = '$ID'),
+m as (select id, seq, type, time_created at, data d from session_message where session_id = '$ID'),
+part as (
+  select m.seq, p.ordinal n, p.time_created at, p.data d from m join session_part p on p.message_id = m.id
+    where p.type in ('text', 'tool')
+  union all
+  select m.seq, j.key, m.at, j.value from m, json_each(m.d, '$.content') j where m.type = 'assistant' and j.type = 'object'
+),
+tool as (
+  select seq, n, at, d ->> '$.id' id, d ->> '$.name' name, d ->> '$.state.status' status, d -> '$.state.input' i,
+    d ->> '$.state.metadata.exit' code,
+    coalesce(d ->> '$.state.error.message',
+      (select group_concat(c.value ->> '$.text', char(10)) from json_each(d, '$.state.content') c), '') said,
+    coalesce(d ->> '$.state.input.workdir', '') wd
+  from part where d ->> '$.type' = 'tool'
+),
+line as (
+  select -1 seq, 0 n, 0 at, json_object('type', 'session', 'host', 'opencode', 'cwd', dir) j from s
+  union all
+  select seq, 0, at, json_object('role', 'user', 'content', coalesce(d ->> '$.text', '')) from m where type = 'user'
+  union all
+  select seq, 0, at, json_object('role', 'user', 'content', '<task-notification><task-id>'
+      || coalesce(d ->> '$.metadata.shellID', d ->> '$.metadata.childID') || '</task-id><status>'
+      || iif(coalesce(d ->> '$.metadata.exit', 0) <> 0, 'failed', d ->> '$.metadata.state') || '</status>')
+    from m where type = 'synthetic' and d ->> '$.metadata.source' in ('shell', 'subagent')
+  union all
+  select seq, n, at, json_object('role', 'assistant', 'content', json_array(json_object('type', 'text', 'text', d ->> '$.text')))
+    from part where d ->> '$.type' = 'text'
+  union all
+  select seq, n, at, json_object('role', 'assistant', 'cwd', iif(wd like '/%', wd, (select dir from s) || iif(wd = '', '', '/' || wd)),
+      'content', json_array(json_object('type', 'toolCall', 'id', id, 'name', name, 'arguments', json_object(
+        'command', coalesce(i ->> '$.command', ''), 'description', coalesce(i ->> '$.description', ''),
+        'path', coalesce(i ->> '$.path', i ->> '$.filePath', ''), 'questions', coalesce(i -> '$.questions', json('[]'))))))
+    from tool
+  union all
+  select seq, n + 0.5, at, json_object('role', 'toolResult', 'toolCallId', id,
+      'isError', json(iif(status = 'error' or coalesce(code, 0) <> 0, 'true', 'false')),
+      'content', iif(name in ('shell', 'bash', 'question'), said, substr(said, 1, 700)))
+    from tool where status in ('completed', 'error')
+)
+select iif(seq < 0, j, json_object('type', 'message', 'timestamp', strftime('%Y-%m-%dT%H:%M:%SZ', at / 1000, 'unixepoch'), 'message', json(j)))
+from line order by seq, n
+"#
+
+fn database() -> str needs { std.sys.Env } {
+    let data = std.sys.Env.var("XDG_DATA_HOME") ?? ""
+    if data != "" { "$data/$DB" } else { "${std.sys.Env.var("HOME") ?? ""}/.local/share/$DB" }
+}
+
+fn ask_db(db: str, query: str) -> Option<str> needs { std.sys.Process } {
+    // `-init` keeps the user's own settings from changing the output.
+    output("sqlite3", ["-init", "/dev/null", "-readonly", "-batch", "-noheader", "-list", db.clone(), query.clone()], 60)
+}
+
+/// Whether `id` can be an OpenCode session ID or the start of one. Only such text reaches a query.
+pub fn is_opencode(id: str) -> bool {
+    if !id.starts_with("ses_") || id.len() < 10 { return false }
+    for i in 4..id.len() { if !std.text.is_ascii_alnum(id.byte(i)) { return false } }
+    true
+}
+
+/// A session OpenCode holds, and when it last changed.
+pub struct Held { pub id: str, pub ns: i64 }
+
+/// The latest session whose ID starts with `id`.
+pub fn held(id: str) -> Option<Held> needs { std.sys.Env, std.sys.Process } { held_in(database(), id) }
+
+pub fn held_in(db: str, id: str) -> Option<Held> needs { std.sys.Process } {
+    if !is_opencode(id) { return .None }
+    let row = ask_db(db, "select id, time_updated from session_v2 where id >= '$id' and id < '$id~' order by time_updated desc limit 1") ?? return .None
+    let f = row.trim().split("|")
+    if f.len() != 2 { return .None }
+    let ms = try { std.text.parse_i64(f[1])? } catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+    .Some(Held { id: f[0].clone(), ns: ms * 1_000_000 })
+}
+
+/// Reads a whole session; false when the database gives no answer.
+pub fn Log.read_opencode(mut l: Log, id: str) -> bool needs { std.sys.Env, std.sys.Process } { l.read_db(database(), id) }
+
+pub fn Log.read_db(mut l: Log, db: str, id: str) -> bool needs { std.sys.Process } {
+    if !is_opencode(id) { return false }
+    let text = ask_db(db, QUERY.replace("$$ID", id)) ?? return false
+    for line in text.lines() { l.take(std.bytes.of_str(line)) }
+    true
+}

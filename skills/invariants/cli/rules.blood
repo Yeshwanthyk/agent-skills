@@ -1,0 +1,241 @@
+/// The rules a config names, and a verdict for each.
+namespace tla_chart
+
+pub const DEADLOCK: str = "deadlock"
+
+pub struct Section { pub key: str, pub text: str }
+
+fn is_key(word: str) -> bool {
+    match word {
+        "CONSTANTS" | "CONSTANT" | "INIT" | "NEXT" | "SPECIFICATION" | "INVARIANTS" | "INVARIANT" | "PROPERTIES" => true
+        "PROPERTY" | "CONSTRAINTS" | "CONSTRAINT" | "ACTION_CONSTRAINTS" | "ACTION_CONSTRAINT" | "SYMMETRY" => true
+        "VIEW" | "ALIAS" | "POSTCONDITION" | "CHECK_DEADLOCK" => true
+        _ => false
+    }
+}
+
+fn is_rule_key(word: str) -> bool {
+    match word {
+        "INVARIANT" | "INVARIANTS" | "PROPERTY" | "PROPERTIES" | "CHECK_DEADLOCK" => true
+        _ => false
+    }
+}
+
+fn uncomment(text: str) -> str {
+    let kept = std.text.join([if cut(line, "\\*") is .Some(p) { p.0.clone() } else { line.clone() } for line in text.split("\n")], "\n")
+    let out = ""
+    loop {
+        let .Some(open) = cut(kept, "(*") else { break }
+        let .Some(close) = cut(open.1, "*)") else { break }
+        out.push(open.0)
+        kept = close.1.clone()
+    }
+    out.push(kept)
+    out
+}
+
+pub fn sections_of(text: str) -> Vec<Section> {
+    let src = uncomment(text)
+    let bytes = std.bytes.of_str(src)
+    let out: Vec<Section> = []
+    let key = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < bytes.len() {
+        if !is_word(bytes[i]) {
+            i += 1
+            continue
+        }
+        let start_ = i
+        while i < bytes.len() && is_word(bytes[i]) { i += 1 }
+        let word = src[start_..i].clone()
+        if is_key(word) {
+            if !key.is_empty() { out.push(Section { key: key.clone(), text: src[from..start_].trim().clone() }) }
+            key = word
+            from = i
+        }
+    }
+    if !key.is_empty() { out.push(Section { key, text: src[from..src.len()].trim().clone() }) }
+    out
+}
+
+pub fn read_cfg(path: str) -> Vec<Section> needs { std.sys.Fs } fails { Stop } { sections_of(read(path)?) }
+
+pub fn words(text: str) -> Vec<str> { [w.clone() for w in text.replace("\n", " ").replace("\t", " ").replace("\r", " ").split(" ") if !w.is_empty()] }
+
+pub struct Named { pub invs: Vec<str> = [], pub props: Vec<str> = [], pub deadlock: bool = true }
+
+pub fn named(sections: [Section]) -> Named {
+    let out = Named {}
+    for s in sections {
+        match s.key {
+            "INVARIANT" | "INVARIANTS" => { for w in words(s.text) { out.invs.push(w.clone()) } }
+            "PROPERTY" | "PROPERTIES" => { for w in words(s.text) { out.props.push(w.clone()) } }
+            "CHECK_DEADLOCK" => { out.deadlock = s.text != "FALSE" }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The config's constants and behavior with only these rules.
+pub fn cfg_text(sections: [Section], rules: Named) -> str {
+    let out = ""
+    for s in sections { if !is_rule_key(s.key) { out.push("${s.key} ${s.text}\n") } }
+    if !rules.invs.is_empty() { out.push("INVARIANT ${std.text.join(rules.invs, " ")}\n") }
+    if !rules.props.is_empty() { out.push("PROPERTY ${std.text.join(rules.props, " ")}\n") }
+    out.push(if rules.deadlock { "CHECK_DEADLOCK TRUE\n" } else { "CHECK_DEADLOCK FALSE\n" })
+    out
+}
+
+/// Why this config cannot count as coverage, or "".
+fn missing(cfg: str, has: Named, required: [str]) -> str {
+    let gone: Set<str> = Set.new()
+    for r in required { if !one_of(has.invs, r) && !one_of(has.props, r) { gone.insert(r.clone()) } }
+    let list = gone.items()
+    list.sort()
+    if !list.is_empty() { return "$cfg: not checked (missing configured rules: ${std.text.join(list, ", ")})" }
+    if has.invs.is_empty() && has.props.is_empty() { return "$cfg: not checked (no named INVARIANT or PROPERTY)" }
+    ""
+}
+
+pub fn one_of(list: [str], x: str) -> bool {
+    for l in list { if l == x { return true } }
+    false
+}
+
+/// Fails before any engine starts when a config leaves out a required rule, or the fix drops one.
+pub fn require_coverage(cfg: str, fix: str, required: [str]) needs { std.sys.Fs } fails { Stop } {
+    let base_ = named(read_cfg(cfg)?)
+    let gap = missing(cfg, base_, required)
+    if gap.is_empty() && !fix.is_empty() {
+        let fixed = named(read_cfg(fix)?)
+        let all = base_.invs.clone()
+        for p in base_.props { all.push(p.clone()) }
+        gap = missing(fix, fixed, all)
+        if gap.is_empty() && base_.deadlock && !fixed.deadlock { gap = "$fix: not checked (baseline deadlock check disabled)" }
+    }
+    if !gap.is_empty() { fail Stop { msg: gap, code: 2 } }
+}
+
+@derive(std.Eq, Copy)
+pub enum Outcome { Holds, Broken, Unchecked }
+
+pub struct Verdict { pub rule: str, pub outcome: Outcome, pub why: str = "", pub trace: Trace = Trace {}, pub steps: Vec<Step> = [] }
+
+/// `space` is the size of the completed search; `halt` the output of a run that failed outright.
+pub struct Rules { pub cfg: str, pub verdicts: Vec<Verdict>, pub space: str = "", pub halt: str = "" }
+
+pub fn find_rule(r: Rules, name: str) -> Option<Outcome> {
+    for v in r.verdicts { if v.rule == name { return .Some(v.outcome) } }
+    .None
+}
+
+fn count(r: Rules, o: Outcome) -> u64 {
+    let n: u64 = 0
+    for v in r.verdicts { if v.outcome == o { n += 1 } }
+    n
+}
+
+fn space_of(out: str) -> str {
+    let text = ""
+    for line in out.split("\n") {
+        if cut(line, " states generated, ") is .Some(p) {
+            if cut(p.1, " distinct states found") is .Some(d) { text = "${d.0} distinct states" }
+        }
+        if cut(line, "depth of the complete state graph search is ") is .Some(p) {
+            if leading(p.1) is .Some(d) { text.push(", depth ${d.0}") }
+        }
+    }
+    text
+}
+
+/// What one config is checked with.
+pub struct Job { pub es: str, pub spec: str, pub cfg: str, pub chart: str, pub timeout: u64, pub limit: u64 = 0 }
+
+/// Every rule gets a verdict: a broken rule is dropped and the check reruns, so one bug does not hide the next.
+/// Invariants and deadlock share runs; each PROPERTY gets its own.
+pub fn check_rules(j: Job, dir: str) -> Rules needs { std.sys.Fs, std.sys.Process } fails { Stop } {
+    let sections = read_cfg(j.cfg)?
+    let has = named(sections)
+    let order = has.invs.clone()
+    if has.deadlock { order.push(DEADLOCK.clone()) }
+    for p in has.props { order.push(p.clone()) }
+    let done: Vec<Verdict> = []
+    let r = Rules { cfg: j.cfg.clone(), verdicts: [] }
+    let batch: u64 = 0
+    let left = order[0..order.len() - has.props.len()].to_vec()
+    while batch <= has.props.len() && r.halt.is_empty() {
+        if batch > 0 { left = [has.props[batch - 1].clone()] }
+        while !left.is_empty() {
+            let rules = if batch > 0 { Named { props: left.clone(), deadlock: false } } else {
+                Named { invs: [x.clone() for x in left if x != DEADLOCK], deadlock: one_of(left, DEADLOCK) }
+            }
+            let cfg = "$dir/rules.cfg"
+            save(cfg, cfg_text(sections, rules))?
+            let e = check(Check { es: j.es.clone(), spec: j.spec.clone(), cfg, timeout: j.timeout })?
+            if e.code == .None {
+                for x in left { done.push(Verdict { rule: x.clone(), outcome: .Unchecked, why: "no result in ${j.timeout}s (--timeout)" }) }
+                break
+            }
+            let code = e.code ?? 255
+            if code == 0 {
+                if r.space.is_empty() { r.space = space_of(e.out) }
+                for x in left { done.push(Verdict { rule: x.clone(), outcome: .Holds }) }
+                break
+            }
+            // Each progress run selects exactly one property, even if the message omits its name.
+            let name = if batch > 0 && code == 13 { left[0].clone() } else { violated(e.out) ?? "" }
+            if code >= 11 && code <= 13 && one_of(left, name) {
+                let trace = parse_trace(e.out)
+                let steps = walk(trace.states, j.chart)
+                left = [x.clone() for x in left if x != name]
+                done.push(Verdict { rule: name, outcome: .Broken, trace, steps })
+                continue
+            }
+            r.halt = "${meaning(e.code)}:\n${tail(e.out, 25)}"
+            for x in left { done.push(Verdict { rule: x.clone(), outcome: .Unchecked, why: meaning(e.code) }) }
+            break
+        }
+        batch += 1
+    }
+    for name in order {
+        let at: u64 = 0
+        while at < done.len() && done[at].rule != name { at += 1 }
+        r.verdicts.push(if at < done.len() { done[at].clone() } else {
+            Verdict { rule: name.clone(), outcome: .Unchecked, why: "an earlier run stopped" }
+        })
+    }
+    r
+}
+
+pub fn report_rules(label: str, r: Rules) -> str {
+    let broken = count(r, .Broken)
+    let open = count(r, .Unchecked)
+    let parts: Vec<str> = []
+    if broken > 0 { parts.push("$broken broken") }
+    if open > 0 { parts.push("$open not checked") }
+    let head = if parts.is_empty() { "every rule holds" } else { std.text.join(parts, ", ") }
+    let space = if r.space.is_empty() { "state space not completed" } else { r.space.clone() }
+    let out = "$label (${base(r.cfg)}): $head · $space · $ENGINE"
+    for v in r.verdicts {
+        match v.outcome {
+            .Holds => { out.push("\n  ${v.rule}: holds") }
+            .Unchecked => { out.push("\n  ${v.rule}: not checked (${v.why})") }
+            .Broken => { out.push("\n  ${v.rule}: broken, ${v.steps.len()} steps\n${story_of(v.steps, v.trace.back, "    ")}") }
+        }
+    }
+    if !r.halt.is_empty() { out.push("\n${r.halt}") }
+    out
+}
+
+/// 0 when the final model holds, 1 when a rule breaks, 2 when one is left unchecked in either model.
+pub fn verdict_code(now: Rules, fixed: Option<Rules>) -> u8 {
+    let final_ = now
+    if fixed is .Some(f) {
+        if !now.halt.is_empty() || count(now, .Unchecked) > 0 { return 2 }
+        final_ = f
+    }
+    if count(final_, .Broken) > 0 { return 1 }
+    if count(final_, .Unchecked) > 0 || !final_.halt.is_empty() { 2 } else { 0 }
+}

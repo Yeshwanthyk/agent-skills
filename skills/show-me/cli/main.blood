@@ -1,0 +1,92 @@
+/// Builds the static PR images: one light style (`assets/pr-cards.css`), no scripts, no viewer chrome.
+namespace pr_cards
+
+pub const USAGE: str = r#"usage: pr-cards schema SPEC.json -o OUT.png   schema-diff card; marks are computed from base and head
+       pr-cards card FRAG.html -o OUT.png     any other card (type, JSON example, flow) from an HTML fragment
+
+Both write OUT.png at 2x and keep the page beside it as OUT.page.html.
+
+SPEC.json:
+  {"base_ref": "master",
+   "tables": [{"name": "TransactionPolicy", "pill": "1 live per business",
+               "base": {"business": "fk", "is_default": "bool"},
+               "head": {"business": "fk", "is_default": "bool null"},
+               "notes": {"is_default": "deprecated, dropped in #36075"}}]}
+  base null: a new table. head null: a deleted one. pill and notes are optional.
+  Fields only in head are added, only in base removed, different values changed; equal fields fold into one grey line.
+
+FRAG.html uses the classes in pr-cards.css. <pre data-json="factory.json"></pre> is filled with that file, coloured.
+A fragment may not carry <script>, <style>, <link>, style= or remote URLs."#
+
+/// A message for the user; the program prints it and exits 1.
+pub struct Stop { pub msg: str }
+
+pub fn stop(msg: str) fails { Stop } { fail Stop { msg: msg.clone() } }
+
+/// The skill's folder, set by `scripts/pr-cards`; tests run from `cli`.
+pub fn skill(path: str) -> str needs { std.sys.Env } {
+    let root = std.sys.Env.var("SKILL_DIR") ?? ".."
+    "$root/$path"
+}
+
+pub fn read(path: str) -> str needs { std.sys.Fs } fails { Stop } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => { fail Stop { msg: "$path: cannot read file" } }
+        std.Malformed { .. } => { fail Stop { msg: "$path: not UTF-8 text" } }
+    }
+}
+
+/// Splits at the first `sep`.
+pub fn cut(text: str, sep: str) -> Option<(str, str)> {
+    try {
+        let p = std.text.split_once(text, sep)?
+        .Some((p.before.clone(), p.after.clone()))
+    } catch { std.NotFound { .. } => .None }
+}
+
+pub fn esc(text: str) -> str {
+    text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#x27;")
+}
+
+fn page(body: str) -> str needs { std.sys.Env, std.sys.Fs } fails { Stop } {
+    let css = read(skill("assets/pr-cards.css"))?
+    "<!doctype html><html><head><meta charset=utf-8><style>$css</style></head><body><main class=\"sheet\">$body</main></body></html>\n"
+}
+
+fn done(o: std.sys.Output) -> bool { o.status == .Code { code: 0 } }
+
+/// Writes the page, then has the viz skill beside this one take its picture.
+fn shoot(body: str, out: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop } {
+    let stem = if out.ends_with(".png") { out[0..out.len() - 4].clone() } else { out.clone() }
+    let html = "$stem.page.html"
+    let text = page(body)?
+    let viz = skill("../viz/scripts/viz")
+    try {
+        std.sys.write_text(html, text)?
+        let cmd = std.sys.command(viz)
+        cmd.args = ["shot", html.clone(), "-o", out.clone()]
+        let r = std.sys.Process.run_status(cmd)?
+        std.sys.Stdio.write_out(std.bytes.of_str(r.stdout))?
+        if !done(r) { std.sys.Stdio.eprintln(r.stderr.trim()) }
+        if done(r) { 0 } else { 1 }
+    } catch { std.sys.IoError { .. } => { fail Stop { msg: "could not write $html or run $viz" } } }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let a = std.os.args()
+        if a.len() != 4 || a[2] != "-o" || !(a[0] == "schema" || a[0] == "card") {
+            std.sys.Stdio.eprintln(USAGE)
+            return 1
+        }
+        try {
+            let body = if a[0] == "schema" { schema(read(a[1])?, a[1])? } else { card(read(a[1])?, a[1])? }
+            shoot(body, a[3])?
+        } catch {
+            Stop { msg } => {
+                std.sys.Stdio.eprintln(msg)
+                1
+            }
+        }
+    }
+}

@@ -1,0 +1,379 @@
+namespace powerball_cli
+
+/// What a session read and claimed so far.
+@derive(std.Json)
+pub struct State {
+    pub skills: Vec<str> = [],
+    pub playbooks: Vec<str> = [],
+    pub principles: Vec<str> = [],
+    pub references: Vec<str> = [],
+    /// Text of each `Method:` and `Used:` line in the replies.
+    pub method: Vec<str> = [],
+    pub used: Vec<str> = [],
+    pub mode_loads: u64 = 0,
+}
+
+/// A state and how far into the transcript it goes; the status line's cache.
+@derive(std.Json)
+pub struct Saved {
+    pub offset: u64 = 0,
+    pub state: State = State {},
+}
+
+@derive(std.Json)
+pub struct Claims {
+    pub skills: Vec<str> = [],
+    pub playbooks: Vec<str> = [],
+    pub principles: Vec<str> = [],
+}
+
+@derive(std.Json)
+pub struct Report {
+    pub skills: Vec<str>,
+    pub playbooks: Vec<str>,
+    pub principles: Vec<str>,
+    pub references: Vec<str>,
+    pub method: Vec<str>,
+    pub used: Vec<str>,
+    pub mode_loads: u64,
+    pub claimed: Option<Claims>,
+    pub unread_claims: Vec<str>,
+}
+
+const MODE: str = "yesh-router"
+
+fn is_word(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' }
+
+fn is_name(b: u8) -> bool { is_word(b) || b == '-' }
+
+/// End of the run of name bytes that starts at `at`.
+fn name_end(s: [u8], at: u64) -> u64 {
+    let i = at
+    while i < s.len() && is_name(s[i]) { i += 1 }
+    i
+}
+
+fn add(mut v: Vec<str>, name: str) {
+    if !v.contains(name) { v.push(name.clone()) }
+}
+
+/// The first 200 characters.
+fn short(s: str) -> str {
+    let i: u64 = 0
+    let seen: u64 = 0
+    while i < s.len() && seen < 200 {
+        i += 1
+        while i < s.len() && !s.is_char_boundary(i) { i += 1 }
+        seen += 1
+    }
+    s[0..i].clone()
+}
+
+fn State.loaded(mut st: State, name: str) {
+    if name == MODE { st.mode_loads += 1 } else { add(mut st.skills, name) }
+}
+
+/// `<at><stem>.md`: the stem, when a file name of that shape starts at `at`.
+fn md_stem(s: str, at: u64) -> Option<str> {
+    let end = name_end(s, at)
+    if end > at && std.text.matches_at(s, end, ".md") { .Some(s[at..end].clone()) } else { .None }
+}
+
+/// Records every skill, playbook, principle and reference path named in a tool call's arguments.
+pub fn State.paths(mut st: State, s: str) {
+    if !s.contains(".md") { return }
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        i += 1
+        // A path part starts the text or follows a space, quote, slash or similar.
+        if !(c == ' ' || c == '\'' || c == '"' || c == '=' || c == '/' || c == '(' || c == '<' || c == ':') { continue }
+        if i >= b.len() || !std.text.is_ascii_lower(b[i]) { continue }
+        let end = name_end(b, i)
+        if end >= b.len() || b[end] != '/' { continue }
+        let at = end + 1
+        if std.text.matches_at(s, at, "SKILL.md") {
+            let name = s[i..end].clone()
+            st.loaded(name)
+            i = at + 8
+            continue
+        }
+        // Playbooks and references outside the router are skill internals.
+        if s[i..end] != MODE { continue }
+        if std.text.matches_at(s, at, "playbooks/") {
+            if md_stem(s, at + 10) is .Some(n) { add(mut st.playbooks, n) }
+        } else if std.text.matches_at(s, at, "references/principles/") {
+            if md_stem(s, at + 22) is .Some(n) { add(mut st.principles, n) }
+        } else if std.text.matches_at(s, at, "references/") {
+            if md_stem(s, at + 11) is .Some(n) { add(mut st.references, n) }
+        }
+    }
+}
+
+/// Records skills whose text the host loaded into a user message.
+fn State.loaded_text(mut st: State, text: str) {
+    let claude = text.split("Base directory for this skill: ")
+    for i in 1..claude.len() {
+        let s = claude[i].clone()
+        let stop: u64 = 0
+        while stop < s.len() && !std.text.is_ascii_space(s.byte(stop)) { stop += 1 }
+        let at = stop
+        while at > 0 {
+            at -= 1
+            if s.byte(at) == '/' && at + 1 < stop && is_name(s.byte(at + 1)) {
+                let name = s[at + 1..name_end(s, at + 1)].clone()
+                st.loaded(name)
+                break
+            }
+        }
+    }
+    let pi = text.split("<skill name=\"")
+    for i in 1..pi.len() {
+        let s = pi[i].clone()
+        let end = name_end(s, 0)
+        if end > 0 && std.text.matches_at(s, end, "\" location=") {
+            let name = s[0..end].clone()
+            st.loaded(name)
+        }
+    }
+}
+
+/// Records lines that open with `Method:` or `Used:`, bold or not.
+pub fn State.claim_lines(mut st: State, text: str) {
+    if !text.contains("Method:") && !text.contains("Used:") { return }
+    let b: [u8] = text
+    let i: u64 = 0
+    let clean = true
+    while i < b.len() {
+        let is_method = std.text.matches_at(text, i, "Method:")
+        if clean && (is_method || std.text.matches_at(text, i, "Used:")) {
+            let at = i + (if is_method { 7 } else { 5 })
+            while at < b.len() && b[at] == '*' { at += 1 }
+            while at < b.len() && std.text.is_ascii_space(b[at]) { at += 1 }
+            let end = std.bytes.find_byte(b, at, b.len(), '\n')
+            if end > at {
+                let rest = short(text[at..end].trim())
+                if is_method { st.method.push(rest) } else { st.used.push(rest) }
+            }
+            i = end
+            continue
+        }
+        if b[i] == '\n' { clean = true } else if is_word(b[i]) { clean = false }
+        i += 1
+    }
+}
+
+fn all_text(content: std.json.Cursor) -> str fails { std.json.Bad } {
+    if content.kind()? == .Str { return content.as_str()? }
+    let out: Vec<str> = []
+    if content.kind()? == .Array {
+        let it = content
+        while it.next_elem()? is .Some(b) {
+            if b.kind()? == .Object && b.str_or("type", "")? == "text" { out.push(b.str_or("text", "")?) }
+        }
+    }
+    std.text.join(out, "\n")
+}
+
+fn State.block(mut st: State, b: std.json.Cursor) fails { std.json.Bad } {
+    if b.kind()? != .Object { return }
+    let t = b.str_or("type", "")?
+    if t == "text" {
+        let text = b.str_or("text", "")?
+        st.claim_lines(text)
+        return
+    }
+    if t != "tool_use" && t != "toolCall" { return }
+    let .Some(args) = b.opt_field(if t == "tool_use" { "input" } else { "arguments" })? else { return }
+    if args.kind()? != .Object { return }
+    if b.str_or("name", "")? == "Skill" {
+        let skill = args.str_or("skill", "")?
+        if skill != "" {
+            let parts = skill.split(":")
+            let name = parts[parts.len() - 1].clone()
+            st.loaded(name)
+            return
+        }
+    }
+    let raw = std.text.from_utf8_lossy(args.raw()?)
+    st.paths(raw)
+}
+
+/// Adds one transcript entry, Claude Code or pi.
+pub fn State.entry(mut st: State, line: [u8]) fails { std.json.Bad } {
+    let e = std.json.Cursor.new(line)
+    if e.kind()? != .Object || e.bool_or("isSidechain", false)? { return }
+    let .Some(msg) = e.opt_field("message")? else { return }
+    if msg.kind()? != .Object { return }
+    let role = msg.str_or("role", e.str_or("type", "")?)?
+    let .Some(content) = msg.opt_field("content")? else { return }
+    if role == "user" {
+        let text = all_text(content)?
+        st.loaded_text(text)
+    } else if role == "assistant" && content.kind()? == .Array {
+        let it = content
+        while it.next_elem()? is .Some(b) { st.block(b)? }
+    }
+}
+
+/// Records one line; false when it is not the JSON expected.
+fn State.took(mut st: State, line: [u8]) -> bool {
+    try {
+        st.entry(line)?
+        true
+    } catch { std.json.Bad { .. } => false }
+}
+
+/// How much of a transcript is read at a time.
+const PIECE: u64 = 1 << 17
+
+/// What a line too long for one piece must hold to matter: text a host loaded, or an assistant's entry with a path, a skill or a claim.
+const LOADED: [str; 2] = ["Base directory for this skill: ", "<skill name="]
+const ENTRY: str = "\"assistant\""
+const NAMED: [str; 4] = [".md", "\"Skill\"", "Method:", "Used:"]
+const LONGEST_MARK: u64 = 31
+
+fn holds(b: [u8], mark: str) -> bool { std.bytes.find(b, 0, b.len(), std.bytes.of_str(mark)) < b.len() }
+
+/// Reads the complete lines after the saved place, a piece at a time.
+/// A line still being written stays for the next call.
+pub fn Saved.follow(mut s: Saved, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let size = std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?.len
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(fd)
+    let piece = std.bytes.Bytes.new()
+    while s.offset < size {
+        read_piece(fd, s.offset, std.num.min(size - s.offset, PIECE), mut piece)?
+        let b = piece.view_of()
+        let at: u64 = 0
+        loop {
+            let end = std.bytes.find_byte(b, at, b.len(), '\n')
+            if end >= b.len() { break }
+            // Lines that are not JSON are skipped.
+            let _ = s.state.took(b[at..end])
+            at = end + 1
+        }
+        if at == 0 { at = s.long_line(fd, size, mut piece)? ?? return }
+        s.offset += at
+    }
+}
+
+fn read_piece(fd: std.os.Fd, at: u64, n: u64, mut piece: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    piece.clear()
+    while piece.len() < n { if std.sys.Fs.read_at(fd, at + piece.len(), n - piece.len(), mut piece)? == 0 { fail std.sys.io_of(5, "transcript") } }
+}
+
+/// Takes a line longer than a piece and gives its length with the newline; `.None` when it has no end yet.
+/// Most are tool results and images, so the line is searched first and held whole only when it matters.
+fn Saved.long_line(mut s: Saved, fd: std.os.Fd, size: u64, mut piece: std.bytes.Bytes) -> Option<u64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let from = s.offset
+    let at = from
+    let entry = false
+    let wanted = false
+    loop {
+        let n = std.num.min(size - at, PIECE)
+        read_piece(fd, at, n, mut piece)?
+        let end = std.bytes.find_byte(piece.view_of(), 0, n, '\n')
+        let part = piece.view_of()[0..end]
+        if !entry && !wanted && holds(part, ENTRY) {
+            entry = true
+            // The parts before this one were not searched for names.
+            if at > from {
+                at = from
+                continue
+            }
+        }
+        for m in LOADED { wanted = wanted || holds(part, m) }
+        if entry { for m in NAMED { wanted = wanted || holds(part, m) } }
+        if end < n {
+            let len = at + end - from
+            if wanted {
+                read_piece(fd, from, len, mut piece)?
+                let _ = s.state.took(piece.view_of())
+                piece = std.bytes.Bytes.new()
+            }
+            return .Some(len + 1)
+        }
+        if at + n == size { return .None }
+        // A mark may straddle two pieces.
+        at += n - LONGEST_MARK
+    }
+}
+
+/// Skills, playbooks and principles named on the last `Used:` line.
+pub fn claims(st: State) -> Option<Claims> {
+    if st.used.is_empty() { return .None }
+    let out = Claims {}
+    let parts = st.used[st.used.len() - 1].split("·")
+    for i in 0..parts.len() {
+        let halves = std.text.splitn(parts[i].trim(), ":", 2)
+        // Anything but the first part needs a label; "steps 4/5" has none.
+        if halves.len() < 2 && i > 0 { continue }
+        let key = if halves.len() == 2 { std.text.lower(halves[0].trim()) } else { "" }
+        for raw in halves[halves.len() - 1].replace("+", ",").split(",") {
+            if std.text.trim_matches(raw, " `*—-") == "" { continue }
+            let name = std.text.trim_matches(raw, " `*").clone()
+            if i == 0 || key == "skills" { out.skills.push(name) }
+            else if key.starts_with("playbook") { out.playbooks.push(name) }
+            else if key.starts_with("principle") { out.principles.push(name) }
+        }
+    }
+    .Some(out)
+}
+
+fn missing(claimed: Vec<str>, read: Vec<str>, kind: str) -> Vec<str> {
+    ["$kind:$n" for n in claimed if n.lower() != "direct" && n.lower() != "none" && !read.contains(n)]
+}
+
+/// Names on the last `Used:` line that the session never read.
+pub fn unread(st: State) -> Vec<str> {
+    let .Some(c) = claims(st) else { return [] }
+    let out = missing(c.skills, st.skills, "skill")
+    for m in missing(c.playbooks, st.playbooks, "playbook") { out.push(m.clone()) }
+    for m in missing(c.principles, st.principles, "principle") { out.push(m.clone()) }
+    out
+}
+
+fn tail(v: Vec<str>, n: u64, sep: str) -> str {
+    let from = if v.len() > n { v.len() - n } else { 0 }
+    let out: Vec<str> = [v[i].clone() for i in from..v.len()]
+    std.text.join(out, sep)
+}
+
+pub fn status_line(st: State) -> str {
+    let bits: Vec<str> = []
+    if !st.skills.is_empty() { bits.push(tail(st.skills, 4, "·")) }
+    if !st.playbooks.is_empty() { bits.push("pb ${tail(st.playbooks, 2, "·")}") }
+    if !st.principles.is_empty() { bits.push("${st.principles.len()}p") }
+    let miss = unread(st)
+    if miss.len() > 2 { miss.truncate(2) }
+    if !miss.is_empty() { bits.push("!unread ${std.text.join(miss, ",")}") }
+    std.text.join(bits, " │ ")
+}
+
+pub fn report(st: State) -> Report {
+    Report {
+        skills: st.skills.clone(), playbooks: st.playbooks.clone(), principles: st.principles.clone(),
+        references: st.references.clone(), method: st.method.clone(), used: st.used.clone(),
+        mode_loads: st.mode_loads, claimed: claims(st), unread_claims: unread(st),
+    }
+}
+
+fn row(label: str, v: Vec<str>) -> str {
+    let names = if v.is_empty() { "—" } else { std.text.join(v, ", ") }
+    "$label$names\n"
+}
+
+pub fn report_text(st: State) -> str {
+    let out = row("skills:     ", st.skills)
+    out.push(row("playbooks:  ", st.playbooks))
+    out.push(row("principles: ", st.principles))
+    out.push(row("references: ", st.references))
+    out.push("mode loads: ${st.mode_loads} · Method lines: ${st.method.len()} · Used lines: ${st.used.len()}\n")
+    if !st.method.is_empty() { out.push("last Method: ${tail(st.method, 1, "")}\n") }
+    if !st.used.is_empty() { out.push("last Used:   ${tail(st.used, 1, "")}\n") }
+    let miss = unread(st)
+    if !miss.is_empty() { out.push("claimed but never read: ${std.text.join(miss, ", ")}\n") }
+    out
+}

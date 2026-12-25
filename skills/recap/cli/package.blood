@@ -1,0 +1,5 @@
+Package {
+    name: "recap_cli"
+    version: "0.1.0"
+    entry: "recap_cli.main"
+}

@@ -1,8 +1,9 @@
 #!/usr/bin/env node
-// Screenshot one element of a local HTML page at 2x, light colour scheme, with Chrome over CDP. No npm packages:
-// Node 22+ has WebSocket built in. Prints the element's visible text on stdout so the caller can check it for chrome.
+// Looks at a local HTML page with Chrome over CDP, light colour scheme. No npm packages: Node 22+ has WebSocket built in.
 //
-//   node shot.mjs PAGE.html OUT.png SELECTOR [WIDTH]
+//   node shot.mjs shot PAGE.html WIDTH OUT.png SELECTOR   one element at 2x; prints its visible text, so the caller
+//                                                         can check it for viewer controls
+//   node shot.mjs measure PAGE.html WIDTH                 prints `height N`, then a line for each layout problem
 //
 // CHROME overrides the browser path.
 import { spawn } from 'node:child_process';
@@ -11,8 +12,33 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-const [page, out, sel, width = '1200'] = process.argv.slice(2);
-if (!page || !out || !sel) { console.error('usage: shot.mjs PAGE.html OUT.png SELECTOR [WIDTH]'); process.exit(2); }
+const [mode, page, width, out, sel] = process.argv.slice(2);
+if (!width || (mode === 'shot' ? !sel : mode !== 'measure')) { console.error('usage: shot.mjs shot PAGE WIDTH OUT SELECTOR | measure PAGE WIDTH'); process.exit(2); }
+
+// Runs in the page. Opens every tab, and reports the tallest one and anything drawn wrong.
+async function measure() {
+  const root = document.documentElement, tabs = [...document.querySelectorAll('.vz-tabs button')], problems = new Set();
+  let height = 0;
+  for (const tab of tabs.length ? tabs : [null]) {
+    tab?.click();
+    await new Promise((r) => setTimeout(r, 60));
+    const at = tab ? `${tab.textContent.trim()}: ` : '', name = (el) => `"${el.innerText.split('\n')[0]}"`;
+    height = Math.max(height, document.body.getBoundingClientRect().bottom + scrollY);
+    if (root.scrollWidth > innerWidth) problems.add(`${at}page is ${root.scrollWidth}px wide in a ${innerWidth}px frame`);
+    for (const stage of document.querySelectorAll('.vz-stage')) {
+      if (!stage.offsetWidth) continue;
+      const flow = stage.closest('.vz-flow'), over = flow ? flow.scrollWidth - flow.clientWidth : 0;
+      if (over > 1) problems.add(`${at}${over}px is off to the right and needs scrolling`);
+      const boxes = [...stage.querySelectorAll('.vz-box')].map((el) => ({ el, b: el.getBoundingClientRect() }));
+      boxes.forEach(({ el, b }, i) => {
+        if (el.scrollWidth > el.clientWidth + 1) problems.add(`${at}text runs out of ${name(el)}`);
+        for (const o of boxes.slice(i + 1))
+          if (Math.min(b.right, o.b.right) - Math.max(b.left, o.b.left) > 1 && Math.min(b.bottom, o.b.bottom) - Math.max(b.top, o.b.top) > 1) problems.add(`${at}${name(el)} overlaps ${name(o.el)}`);
+      });
+    }
+  }
+  return [`height ${Math.ceil(height)}`, ...problems].join('\n');
+}
 
 const chrome = process.env.CHROME || ['/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', '/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser'].find(existsSync);
 if (!chrome) { console.error('shot: no Chrome found; set CHROME'); process.exit(2); }
@@ -48,20 +74,27 @@ try {
   await send('Page.navigate', { url: pathToFileURL(resolve(page)).href });
   await until('Page.loadEventFired');
   await new Promise((r) => setTimeout(r, 400)); // fonts and the renderer's first layout
-  const errs = events.filter((e) => e.method === 'Runtime.consoleAPICalled' && e.params.type === 'error').map((e) => e.params.args.map((a) => a.value ?? a.description).join(' '));
+  const errs = events.flatMap(({ method, params: p }) => method === 'Runtime.exceptionThrown' ? [p.exceptionDetails.exception?.description ?? p.exceptionDetails.text]
+    : method === 'Runtime.consoleAPICalled' && p.type === 'error' ? [p.args.map((a) => a.value ?? a.description).join(' ')] : []);
   if (errs.length) { fail('page errors:\n' + errs.join('\n')); }
-  const { result } = await send('Runtime.evaluate', { returnByValue: true, expression: `(() => {
-    const el = document.querySelector(${JSON.stringify(sel)});
-    if (!el) return null;
-    const b = el.getBoundingClientRect();
-    return { x: b.left + scrollX, y: b.top + scrollY, w: b.width, h: b.height, text: el.innerText };
-  })()` });
-  const r = result.value;
-  if (!r) fail(`no element matches ${sel}`);
-  else {
-    const shot = await send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: true, clip: { x: r.x, y: r.y, width: r.w, height: r.h, scale: 1 } });
-    writeFileSync(out, Buffer.from(shot.data, 'base64'));
-    process.stdout.write(r.text);
-    done(0);
+  if (mode === 'measure') {
+    const { result, exceptionDetails: bad } = await send('Runtime.evaluate', { returnByValue: true, awaitPromise: true, expression: `(${measure})()` });
+    if (bad) fail(bad.exception?.description ?? bad.text);
+    else { process.stdout.write(result.value); done(0); }
+  } else {
+    const { result } = await send('Runtime.evaluate', { returnByValue: true, expression: `(() => {
+      const el = document.querySelector(${JSON.stringify(sel)});
+      if (!el) return null;
+      const b = el.getBoundingClientRect();
+      return { x: b.left + scrollX, y: b.top + scrollY, w: b.width, h: b.height, text: el.innerText };
+    })()` });
+    const r = result.value;
+    if (!r) fail(`no element matches ${sel}`);
+    else {
+      const shot = await send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: true, clip: { x: r.x, y: r.y, width: r.w, height: r.h, scale: 1 } });
+      writeFileSync(out, Buffer.from(shot.data, 'base64'));
+      process.stdout.write(r.text);
+      done(0);
+    }
   }
 } catch (e) { fail(e.message); }

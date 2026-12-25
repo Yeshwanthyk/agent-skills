@@ -4,7 +4,7 @@ Run the selected cases and get a graded pass or fail for each.
 
 ## Behaviors
 
-- **R1** `skilleval run --only <ids>` runs exactly the selected cases and writes `eval/results/<run>/`.
+- **R1** `scripts/skills eval run --only <ids>` runs exactly the selected cases and writes `eval/results/<run>/`.
 - **R2** `meta.json` records `repo_dirty` and `skills_hash` for the skills that were tested.
 - **R3** `report` lists pass or fail per case and check, with INFRA trials kept out of the totals.
 
@@ -16,9 +16,8 @@ Run the selected cases and get a graded pass or fail for each.
 ## Drive
 
 ```sh
-cd eval
-python3 -m skilleval run --only <ids> --activation router --repeat 1 --label smoke-router
-python3 -m skilleval report
+scripts/skills eval run --only <ids> --activation router --repeat 1 --label smoke-router
+scripts/skills eval report
 ```
 
 Each action's observable result: `run` prints one line per trial with pass or fail, `report` prints the per-check table, and `result.json` holds the checks.

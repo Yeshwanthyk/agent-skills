@@ -65,6 +65,38 @@ prompt = "Add tests that check order_total's invariants across lots of generated
 expect = { methods = ["invariants"] }
 
 [[case]]
+id = "property-go-offsets"
+activation = "router"
+tier = "task"
+tags = ["property-runner"]
+prompt = "Design a property test for a Go 1.27 scheduler that must keep 9am local time through daylight saving changes. We need a built-in generator that targets timezone transitions. Lead with one runner, then explain the oracle and how to replay failures. No edits."
+expect = { methods = ["invariants"], reads = ["invariants/references/go.md"], answer = ['\A[^\n]*\bHegel\b', 'ZonedDatetimes', 'UTC', 'regression|fixture|concrete'], no_edits = true }
+
+[[case]]
+id = "property-go-reuse"
+activation = "router"
+tier = "task"
+tags = ["property-runner"]
+prompt = "Design a property test for a Go queue. We already use Rapid to generate enqueue and dequeue sequences. Lead with one runner and describe how to check FIFO ordering. No edits."
+expect = { methods = ["invariants"], reads = ["invariants/references/go.md"], answer = ['\A[^\n]*\bRapid\b', 'slice|list|reference (queue|model)'], no_edits = true }
+
+[[case]]
+id = "property-typescript-reuse"
+activation = "router"
+tier = "task"
+tags = ["property-runner"]
+prompt = "Design a property test for a TypeScript webhook handler. Our fast-check suite can already generate duplicate events. Lead with one runner, then explain how to replay a failure. No edits."
+expect = { methods = ["invariants"], reads = ["invariants/references/typescript.md"], answer = ['\A[^\n]*fast-check', 'seed', 'path'], no_edits = true }
+
+[[case]]
+id = "property-rust-reuse"
+activation = "router"
+tier = "task"
+tags = ["property-runner"]
+prompt = "Design a property test for undo and redo in a Rust editor. We already generate valid edit sequences with proptest. Lead with one runner and explain how to check each step. No edits."
+expect = { methods = ["invariants"], reads = ["invariants/references/rust.md"], answer = ['\A[^\n]*\bproptest\b', 'model|snapshot|reference'], no_edits = true }
+
+[[case]]
 id = "pr-description"
 activation = "router"
 prompt = "Write a PR description for the most recent commit."

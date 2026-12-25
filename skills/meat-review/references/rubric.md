@@ -18,7 +18,7 @@ Every patch line carries its file line numbers in a gutter:
 gutter: `new` for added and context lines, `old` for removed lines. A blank
 column means the line does not exist on that side.
 
-This file is the single rubric for meat-review: `meat_review.py prompt` and
+This file is the single rubric for meat-review: `meat-review prompt` and
 kvim's `bin/review reading prompt` both embed it. Edit it to tune what gets
 kept. The principles are adapted from meat's rubric
 (https://github.com/boldsoftware/meat, Apache-2.0, see `meat-LICENSE`),
@@ -39,8 +39,8 @@ alone, and every kept line must earn its place.
   amount_as_cents with currency". Write it as one plain sentence read once:
   no arrows, symbol lists or internal ids. A vague note leaves the reader
   with only a symbol name.
-- `check` reports how many changed lines stay visible. Above about 45% on a
-  change of 40+ lines it reports high pressure: make one more pass over
+- The tool says when too many changed lines stay visible (about 45% of a
+  change of 40+ lines). Then make one more pass over
   repeated edits, setup and tables, keeping every distinct contract,
   condition, effect, stimulus and outcome.
 - Files marked `looks generated` in their header are `generated` unless the
@@ -206,15 +206,14 @@ Reply with only one JSON object, no prose:
 }
 ```
 
-- `tier`: how deep this reading goes, decided from `meat_review.py triage`
+- `tier`: how deep this reading goes, decided from `meat-review triage`
   before the full prompt. `S` is a small change with one idea (a fix in one
   function, a config tweak, docs): no `flow`, and `steps` are optional (each
   kept file becomes its own step). `M` is a change with a few moving parts:
   a `flow` and three to six steps. `L` crosses a boundary (schema, wire
   format, auth, concurrency, many callers): as `M`, plus the blast radius
-  outside the diff (callers, consumers, migrations) as `Check` lines and
-  findings, and the page adds the calldiff call changes as a second tab of
-  the flow. Do not spend an `M` reading on an `S` change.
+  outside the diff (callers, consumers, migrations) as `check` lines and
+  findings. Do not spend an `M` reading on an `S` change.
 - `flow` (`M`, `L`): one [viz](../../viz/references/grammar.md) graph of the
   path the change runs through, not the diff's file list. Draw the callers
   and consumers the change reaches, even outside the diff, so the reader sees
@@ -228,7 +227,7 @@ Reply with only one JSON object, no prose:
     good default, and a step's `viz` can name it;
   - when the change moves behavior, a second `==` section showing the
     before path keeps the old shape one click away.
-  Run nothing to draw it; `check` parses it.
+  Run nothing to draw it; the tool parses it.
 - `steps`: the walk, in reading order. Each step is one idea a reviewer must
   understand before the next makes sense. `title` is at most four words;
   `why` is one sentence on what changed and why; `check` (required for `M`

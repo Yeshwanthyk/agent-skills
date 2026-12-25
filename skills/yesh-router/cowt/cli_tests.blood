@@ -1,0 +1,64 @@
+/// The rules a scratch repo cannot show one by one; .claude/skills/verify-cowt drives the rest for real.
+namespace cowt_cli
+
+priv fn moved(text: str, moves: [Move]) -> str {
+    let r = retarget(std.bytes.of_str(text), moves)
+    if r is .Some(b) { std.bytes.to_str(b) ?? "" } else { "unchanged" }
+}
+
+test "only whole paths are retargeted" {
+    let m: Vec<Move> = [Move { from: "/a/main", to: "/w/new" }]
+    assert moved("x=/a/main/bin:/a/main\n", m) == "x=/w/new/bin:/w/new\n"
+    assert moved("file:///a/main", m) == "file:///w/new"
+    assert moved("/a/main2 /a/main-old /b/a/main", m) == "unchanged"
+}
+
+test "the recorded home is read with and without quotes" {
+    assert recorded_home("#\nVIRTUAL_ENV='/r/.venv'\n") == .Some("/r/.venv")
+    assert recorded_home("  export VIRTUAL_ENV=/r/.venv") == .Some("/r/.venv")
+    assert recorded_home("VIRTUAL_ENV=$$(pwd)") == .None
+}
+
+test "a long or spaced script path starts through sh" {
+    let short: Vec<u8> = [b for b in std.bytes.of_str("#!/t/bin/python\nx\n")]
+    assert portable_shebang(short, "/t") == short
+    let spaced: Vec<u8> = [b for b in std.bytes.of_str("#!/t t/bin/python -E\nx\n")]
+    assert std.bytes.to_str(portable_shebang(spaced, "/t t"))? == "#!/bin/sh\n'''exec' '/t t/bin/python' -E \"$$0\" \"$$@\"\n' '''\nx\n"
+}
+
+test "globs follow the shell" {
+    assert glob("*.env", "a.env") && !glob("*.env", ".env") && glob(".env*", ".env.local")
+    assert glob("t?[a-c]", "txb") && !glob("t?[!a-c]", "txb") && !glob("a", "ab")
+}
+
+test "config values keep order, spaces and newlines" {
+    let c = Config {}
+    c.add("copy.name\nnode_modules .next\0copy.path\n.env\0copy.path\na b\0hook.x\none\ntwo\0copy.cargo\nfalse\0")
+    let w = wanted(c)
+    assert w.names == ["node_modules", ".next"] && w.paths == [".env", "a b"] && !w.cargo && w.python
+    assert c.last("hook.x", "") == "one\ntwo"
+}
+
+test "a matching lockfile wins, then a snapshot, then the freshest, then main" {
+    let d: Vec<Donor> = [
+        Donor { root: "old", matches: false, built: 9 }, Donor { root: "main", matches: false, built: 1 },
+        Donor { root: "a", matches: true, built: 1 }, Donor { root: "b", matches: true, built: 2 },
+        Donor { root: "snap", matches: true, snapshot: true },
+    ]
+    d.sort_by({ a, b => before(a, b, "main") })
+    assert [x.root.clone() for x in d] == ["snap", "b", "a", "main", "old"]
+}
+
+test "the hook block goes after the shebang, once, and comes out clean" {
+    let hook = "#!/bin/sh\nexec other \"$$@\"\n"
+    let on = with_block(hook, "/c/cowt")
+    assert on.starts_with("#!/bin/sh\n# >>> cowt >>>\n") && on.ends_with("exec other \"$$@\"\n")
+    assert with_block(on, "/c/cowt") == on
+    assert without_block(on) == hook
+    assert is_spent(without_block(with_block("", "/c/cowt"))) && !is_spent(hook)
+}
+
+test "worktrees parse with branch, lock and detached state" {
+    let t = parse_trees("worktree /m\nHEAD 1\nbranch refs/heads/a/b\n\nworktree /w x\nHEAD 2\ndetached\nlocked why\n")
+    assert t.len() == 2 && t[0].branch == "a/b" && t[1].path == "/w x" && t[1].detached && t[1].locked
+}

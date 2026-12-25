@@ -1,6 +1,6 @@
 # Parallel worktrees
 
-Use this reference when work gives writers their own git worktrees: orchestrate units, swarm arms, parallel hillclimb hypotheses, and the cleanup after any of them. It applies when `cowt` is on `PATH`; `cowt status` in the repo shows whether the repo is set up. Without cowt, use `git worktree add` and the repository's own install conventions.
+Use this reference when work gives writers their own git worktrees: program units, swarm arms, parallel hillclimb hypotheses, and the cleanup after any of them. It applies when `cowt` is on `PATH`; `cowt status` in the repo shows whether the repo is set up. Without cowt, use `git worktree add` and the repository's own install conventions.
 
 cowt makes a worktree cheap: `node_modules` and configured files arrive as copy-on-write clones in about a second, sharing disk with the main checkout until a file changes. Commands, config, and install are in [cowt](cowt.md).
 

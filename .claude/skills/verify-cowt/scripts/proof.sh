@@ -40,6 +40,8 @@ trap 'exit 130' INT TERM
 # Isolation: scratch HOME and git config, so the hook block calls the cowt under test
 # (no ~/.local/bin/cowt there) and no global fsmonitor or hooksPath leaks in.
 REAL_HOME=$HOME
+# The Blood helper builds once into the real cache, so proofs do not rebuild it.
+export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$HOME/.cache}" PATH="$PATH:$HOME/.blood/bin"
 export HOME="$S/home" GIT_CONFIG_GLOBAL="$S/home/.gitconfig" GIT_CONFIG_NOSYSTEM=1 SHELL=/bin/sh
 git config --global user.name verify; git config --global user.email verify@example.invalid
 git config --global init.defaultBranch main; git config --global core.fsmonitor false
@@ -95,6 +97,10 @@ check SEED-8 "cowt seed fills a worktree made without checkout" \
   "git -C $S/wt3 checkout -q nockout -- . 2>/dev/null; COWT_NO_HOOKS=1 \"$C\" seed $S/wt3 && [ -f $S/wt3/node_modules/lp/i.js ]"
 
 # --- Cargo target directories ---------------------------------------------------
+timed() { # timed <file for output> <command...>: runs it, prints the seconds it took
+  _out=$1; shift
+  { time -p "$@" >>"$_out" 2>&1; } 2>&1 | awk '$1 == "real" { print $2 }'
+}
 ago() { date -v-"$1"H +%Y%m%d%H%M 2>/dev/null || date -d "-$1 hour" +%Y%m%d%H%M; } # BSD or GNU date
 mkcargo() { # mkcargo <dir>: root and nested workspaces, each with a built-looking target/ (stamped an hour ago)
   mkdir -p "$1" && cd "$1" || exit 1
@@ -108,8 +114,8 @@ mkcargo() { # mkcargo <dir>: root and nested workspaces, each with a built-looki
 }
 hold_lock() { # hold_lock <file> <seconds>: flock the file like cargo does; returns once held
   : >"$1"; rm -f "$1.held"
-  /usr/bin/python3 -I -c 'import fcntl,sys,time
-f=open(sys.argv[1]); fcntl.flock(f, fcntl.LOCK_EX); open(sys.argv[1]+".held","w").close(); time.sleep(float(sys.argv[2]))' "$1" "$2" &
+  hold=$(command -v flock || echo "lockf -k") # Linux || macOS; both take flock(2)
+  $hold "$1" sh -c 'touch "$1.held"; sleep "$2"' _ "$1" "$2" &
   while [ ! -e "$1.held" ]; do sleep 0.1; done
 }
 if group CARGO DONOR DRIFT; then
@@ -201,6 +207,76 @@ EOF
     (cd "$S/cr1" && run cargo build --offline)
     check CARGO-6 "a build script's absolute CARGO_MANIFEST_DIR path tracks the worktree, not main" "[ \"\$($S/cr1/target/debug/demo)\" = 'AGAIN AGAIN' ] && [ \"\$($S/cr/target/debug/demo)\" = 'MAIN MAIN' ]"
   fi
+fi
+
+# --- Python virtual environments ------------------------------------------------------
+mkvenv() { # mkvenv <checkout> [recorded root]: an ignored .venv as uv writes it, holding absolute paths
+  v="$1/.venv" from="${2:-$1}"; site="$v/lib/python3.12/site-packages"
+  mkdir -p "$v/bin" "$site/demo-1.dist-info"
+  printf 'home = /usr/bin\ncommand = /usr/bin/python3 -m venv %s/.venv\n' "$from" >"$v/pyvenv.cfg"
+  printf "VIRTUAL_ENV='%s/.venv'\n" "$from" >"$v/bin/activate"
+  printf '#!%s/.venv/bin/python\nprint("%s-other/x")\n' "$from" "$from" >"$v/bin/tool"; chmod 755 "$v/bin/tool"
+  ln -sf /usr/bin/python3 "$v/bin/python"; ln -sf "$from/.venv/bin/tool" "$v/bin/tool-link"
+  printf 'BIN\000%s\n' "$from" >"$v/bin/native"
+  printf '%s/src\n' "$from" >"$site/demo.pth"
+  printf '{"url":"file://%s"}\n' "$from" >"$site/demo-1.dist-info/direct_url.json"
+}
+if group PYTHON; then
+  sp=.venv/lib/python3.12/site-packages
+  mkdir -p "$S/py" && cd "$S/py" && git init -q
+  printf '.venv/\nnode_modules/\n' >.gitignore; echo v1 >uv.lock; echo j1 >package-lock.json; git add -A; git commit -qm init
+  mkvenv "$S/py"; mkdir node_modules; echo main >node_modules/x; run "$C" init
+  run git worktree add -q -b p1 "$S/py1" HEAD
+  check PYTHON-1 "a virtual environment is cloned by default" "[ -f $S/py1/.venv/pyvenv.cfg ]"
+  check PYTHON-2 "its scripts, activate, .pth, links and direct_url.json name the worktree" \
+    "[ \"\$(head -1 $S/py1/.venv/bin/tool)\" = '#!$S/py1/.venv/bin/python' ] && [ \"\$(cat $S/py1/$sp/demo.pth)\" = $S/py1/src ] && grep -q \"'$S/py1/.venv'\" $S/py1/.venv/bin/activate && grep -q 'file://$S/py1\"' $S/py1/$sp/demo-1.dist-info/direct_url.json && [ \"\$(readlink $S/py1/.venv/bin/tool-link)\" = $S/py1/.venv/bin/tool ]"
+  check PYTHON-3 "a path that only starts like the checkout, a binary, and file modes are untouched" \
+    "grep -q '$S/py-other/x' $S/py1/.venv/bin/tool && cmp $S/py/.venv/bin/native $S/py1/.venv/bin/native && [ -x $S/py1/.venv/bin/tool ]"
+  check PYTHON-4 "the donor's environment is not modified" \
+    "[ \"\$(cat $S/py/$sp/demo.pth)\" = $S/py/src ] && [ \"\$(head -1 $S/py/.venv/bin/tool)\" = '#!$S/py/.venv/bin/python' ] && [ -d $S/py1/.venv ]"
+  rm -rf "$S/py1/.venv" "$S/py/.venv"; mkvenv "$S/py1" "$S/py" # a sibling's old copy, never repaired
+  run git -C "$S/py" worktree add -q -b p2 "$S/py2" HEAD
+  check PYTHON-5 "a donor that was itself copied without repair is still repaired" "[ \"\$(cat $S/py2/$sp/demo.pth)\" = $S/py2/src ]"
+  mkvenv "$S/py"; git checkout -q -b np && echo j2 >package-lock.json && git commit -qam j2 && git checkout -q main
+  git worktree add -q "$S/py3" np 2>"$EVID/py3.txt"
+  check PYTHON-6 "each ecosystem follows its own lockfile: node drifts, python does not" \
+    "grep -q 'node_modules: package-lock.json matches no checkout' $EVID/py3.txt && ! grep -q 'venv: .* matches no checkout' $EVID/py3.txt && [ -f $S/py3/.venv/pyvenv.cfg ]"
+  printf '[copy]\n\tpython = false\n' >.git/cowt
+  run git worktree add -q -b p4 "$S/py4" HEAD
+  check PYTHON-7 "copy.python = false skips it" "[ ! -e $S/py4/.venv ] && [ -f $S/py4/node_modules/x ]"
+  rm -f .git/cowt
+  long="$S/$(printf '%0130d' 0)"
+  run git worktree add -q -b p5 "$long" HEAD
+  check PYTHON-8 "a path too long for a #! line gets a /bin/sh one" \
+    "[ \"\$(head -1 $long/.venv/bin/tool)\" = '#!/bin/sh' ] && sed -n 2p $long/.venv/bin/tool | grep -qF \"'$long/.venv/bin/python'\""
+  if command -v uv >/dev/null 2>&1; then
+    mkdir -p "$S/uv/src/demo" && cd "$S/uv" && git init -q && printf '.venv/\n__pycache__/\n' >.gitignore
+    printf '[project]\nname = "demo"\nversion = "0.1.0"\n[project.scripts]\ndemo = "demo:main"\n[build-system]\nrequires = ["setuptools"]\nbuild-backend = "setuptools.build_meta"\n' >pyproject.toml
+    echo 'def main(): print(__file__)' >src/demo/__init__.py
+    if run env HOME="$REAL_HOME" uv sync; then
+      git add pyproject.toml .gitignore uv.lock src/demo/__init__.py; git commit -qm init; run "$C" init
+      run git worktree add -q -b u1 "$S/uv1" HEAD
+      check PYTHON-9 "a real uv project's command runs the worktree's code, not main's" "[ \"\$($S/uv1/.venv/bin/demo)\" = $S/uv1/src/demo/__init__.py ]"
+    else echo "SKIP PYTHON-9 (uv sync failed; see log.txt)"; fi
+  else echo "SKIP PYTHON-9 (needs uv)"; fi
+fi
+
+# --- safety, and seeding without Blood -------------------------------------------------
+if group SAFE FALLBACK; then
+  mkdir -p "$S/sf" && cd "$S/sf" && git init -q
+  printf 'node_modules/\n.venv/\n' >.gitignore; echo a >package-lock.json; git add -A; git commit -qm init
+  mkdir node_modules; echo main >node_modules/x; mkvenv "$S/sf"; run "$C" init
+  git checkout -q -b bare && git rm -q .gitignore && git commit -qm bare && git checkout -q main
+  run git worktree add -q "$S/sf1" bare
+  check SAFE-1 "a directory the new branch does not ignore is not cloned" "[ -d $S/sf1 ] && [ -z \"\$(git -C $S/sf1 status --porcelain)\" ]"
+  run git worktree add -q -b s2 "$S/sf2" HEAD
+  check SAFE-2 "no staging copy is left behind" "[ -f $S/sf2/node_modules/x ] && [ -z \"\$(find $S/sf/.git $S/sf2 -name 'cowt-stage*')\" ]"
+  mkdir -p "$S/nb"
+  HOME="$S/nb" XDG_CACHE_HOME="$S/nb" PATH=/usr/bin:/bin:/usr/sbin:/sbin git worktree add -q -b s3 "$S/sf3" HEAD >"$EVID/noblood.txt" 2>&1; rc=$?
+  check FALLBACK-1 "without Blood, git worktree add still succeeds and says why nothing was seeded" \
+    "[ $rc = 0 ] && [ -f $S/sf3/package-lock.json ] && [ ! -e $S/sf3/node_modules ] && grep -q 'needs Blood' $EVID/noblood.txt"
+  run "$C" seed "$S/sf3"
+  check FALLBACK-2 "seeding that worktree later completes it" "[ \"\$(cat $S/sf3/node_modules/x)\" = main ] && [ -d $S/sf3/.venv ]"
 fi
 
 # --- create -------------------------------------------------------------------
@@ -309,23 +385,18 @@ if [ -n "$REAL" ] && group REAL; then
   free() { df -k "$REAL" | awk 'NR==2{print $4}'; }
   a=$(free)
   COWT_SKIP_HOOK=1 git -c core.fsmonitor=false -C "$REAL" worktree add -q -b "$rb" "$rw" HEAD >>"$LOG" 2>&1
-  t0=$(/usr/bin/python3 -c 'import time;print(time.time())')
-  COWT_NO_HOOKS=1 "$C" seed "$rw" >>"$LOG" 2>&1
-  t1=$(/usr/bin/python3 -c 'import time;print(time.time())')
+  secs=$(COWT_NO_HOOKS=1; export COWT_NO_HOOKS; timed "$LOG" "$C" seed "$rw")
   b=$(free)
-  secs=$(/usr/bin/python3 -c "print(round($t1-$t0,2))"); mb=$(( (a - b) / 1024 ))
+  mb=$(( (a - b) / 1024 ))
   printf 'METRIC\treal_seed_seconds\t%s\nMETRIC\treal_disk_mb\t%s\n' "$secs" "$mb" | tee -a "$RES"
   check REAL-1 "real repo worktree is seeded with node_modules or a Cargo target/" "[ -d $rw/node_modules ] || [ -d $rw/target ]"
   if [ -f "$rw/Cargo.lock" ] && [ -d "$rw/target" ] && command -v cargo >/dev/null 2>&1; then
     # first build after seeding: dependencies should be Fresh, only workspace members compile
-    t0=$(/usr/bin/python3 -c 'import time;print(time.time())')
-    (cd "$rw" && cargo build -v --offline >"$EVID/real-cargo.txt" 2>&1)
-    t1=$(/usr/bin/python3 -c 'import time;print(time.time())')
+    build=$(cd "$rw" && timed "$EVID/real-cargo.txt" cargo build -v --offline)
     fresh=$(grep -c '^ *Fresh ' "$EVID/real-cargo.txt"); compiled=$(grep -c '^ *Compiling ' "$EVID/real-cargo.txt")
-    members=$(cd "$rw" && cargo metadata --offline --no-deps --format-version 1 2>/dev/null |
-      /usr/bin/python3 -c 'import json,sys;print(len(json.load(sys.stdin)["packages"]))')
+    members=$(cd "$rw" && cargo metadata --offline --no-deps --format-version 1 2>/dev/null | grep -o '"manifest_path"' | wc -l)
     printf 'METRIC\treal_cargo_build_seconds\t%s\nMETRIC\treal_cargo_fresh\t%s\nMETRIC\treal_cargo_compiled\t%s\nMETRIC\treal_cargo_members\t%s\n' \
-      "$(/usr/bin/python3 -c "print(round($t1-$t0,2))")" "$fresh" "$compiled" "$members" | tee -a "$RES"
+      "$build" "$fresh" "$compiled" "$members" | tee -a "$RES"
     check REAL-3 "first cargo build in the seeded worktree compiles only workspace members" "[ $fresh -gt 0 ] && [ $compiled -le ${members:-0} ]"
   fi
   "$C" remove -f "$rw" >>"$LOG" 2>&1; git -C "$REAL" branch -qD "$rb" >>"$LOG" 2>&1

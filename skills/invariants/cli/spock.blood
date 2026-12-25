@@ -1,0 +1,366 @@
+/// Runs Spock, and replays its traces through everystate.
+namespace tla_chart
+
+/// How Spock names map onto the TLA+ spec. Without `fields`, only numbers and booleans are carried.
+pub struct Mapping { pub actions: Vec<(str, str)> = [], pub fields: Vec<str> = [] }
+
+pub fn action_map(items: [str]) -> Vec<(str, str)> fails { Stop } {
+    let out: Vec<(str, str)> = []
+    for item in items {
+        let .Some(p) = cut(item, "=") else { fail Stop { msg: "invalid --action-map '$item': expected SPOCK_ACTION=TLA_ACTION" } }
+        out.push((p.0.trim().clone(), p.1.trim().clone()))
+    }
+    out
+}
+
+/// `["credits", "card,credits"]` as distinct names.
+pub fn name_list(items: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in items { for part in item.split(",") { if !part.trim().is_empty() && !one_of(out, part.trim()) { out.push(part.trim().clone()) } } }
+    out
+}
+
+fn mapped(m: Mapping, name: str) -> str {
+    let hit = ""
+    for a in m.actions { if a.0 == name { hit = a.1.clone() } }
+    hit
+}
+
+/// `State::press` or `place_order` as the TLA+ name `Press` or `PlaceOrder`.
+pub fn tla_action(m: Mapping, name: str) -> str {
+    let short = (cut_last(name, "::") ?? ("", name.clone())).1.clone()
+    for hit in [mapped(m, name), mapped(m, short)] { if !hit.is_empty() { return hit.clone() } }
+    let out = ""
+    for part in short.split("_") {
+        if part.is_empty() { continue }
+        let first = part[0..1].clone()
+        out.push(std.text.ascii_upper_str(first))
+        out.push(part[1..part.len()])
+    }
+    out
+}
+
+/// Drops the spaces between JSON tokens, so a record stays on one line.
+fn compact(raw: str) -> str {
+    let out: Vec<u8> = []
+    let inside = false
+    let escaped = false
+    for b in std.bytes.of_str(raw) {
+        if inside {
+            inside = escaped || b != '"'
+            escaped = !escaped && b == '\\'
+        } else {
+            if b == ' ' || b == '\n' || b == '\r' || b == '\t' { continue }
+            inside = b == '"'
+        }
+        out.push(b)
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+fn raw_of(c: std.json.Cursor) -> str fails { std.json.Bad } { compact(std.text.from_utf8_lossy(c.raw()?)) }
+
+/// One Spock trace entry as one line for `everystate conform`.
+fn record(entry: std.json.Cursor, m: Mapping) -> str fails { std.json.Bad } {
+    let seen: Vec<str> = []
+    if entry.opt_field("state")? is .Some(state) {
+        if m.fields.is_empty() {
+            let at = state
+            while at.next_field()? is .Some(f) {
+                let raw = raw_of(f.value)?
+                let kind = f.value.kind()?
+                let whole = kind == .Number && !raw.contains(".") && !raw.contains("e") && !raw.contains("E")
+                if whole || kind == .Bool { seen.push("${std.json.encode(f.key_str()?)}:$raw") }
+            }
+        }
+        for k in m.fields { if state.opt_field(k)? is .Some(v) { seen.push("${std.json.encode(k)}:${raw_of(v)?}") } }
+    }
+    let shown = "\"state\":{${std.text.join(seen, ",")}}"
+    let .Some(name) = entry.opt_str("action")? else { return "{$shown}" }
+    let parts: Vec<str> = ["\"action\":${std.json.encode(tla_action(m, name))}"]
+    let args = text_at(entry, "args", "null")?
+    if args == "null" { args = text_at(entry, "params", "null")? }
+    if args != "null" && args != "[]" { parts.push("\"params\":$args") }
+    if !seen.is_empty() { parts.push(shown) }
+    "{${std.text.join(parts, ",")}}"
+}
+
+/// A recorded Spock trace, one JSON object a line, for everystate.
+pub fn convert(text: str, m: Mapping) -> Vec<str> fails { Stop } {
+    let out: Vec<str> = []
+    let n: u64 = 0
+    for line in text.lines() {
+        n += 1
+        if line.trim().is_empty() { continue }
+        out.push(try { record(std.json.Cursor.new(std.bytes.of_str(line)), m)? } catch {
+            std.json.Bad { .. } => { fail Stop { msg: "trace line $n is not a JSON trace entry" } }
+        })
+    }
+    out
+}
+
+/// One Spock run. `good` is false when it gave no usable answer.
+pub struct Ran {
+    pub code: Option<u8>,
+    pub good: bool = false,
+    pub out: str = "",
+    pub ms: u64,
+    pub kind: str = "?",
+    pub name: str = "",
+    pub distinct: str = "?",
+    pub depth: str = "?",
+    pub proved: str = "0",
+    pub obligations: str = "0",
+    pub trace: Vec<str> = [],
+}
+
+/// What to run Spock on.
+pub struct Spock { pub bin: str, pub spec: str, pub timeout: u64, pub map_: Mapping }
+
+fn text_at(c: std.json.Cursor, key: str, other: str) -> str fails { std.json.Bad } {
+    let .Some(v) = c.opt_field(key)? else { return other.clone() }
+    raw_of(v)?
+}
+
+fn read_answer(mut r: Ran, text: str, m: Mapping, judged: bool) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(std.bytes.of_str(text))
+    if c.kind()? != .Object { return }
+    if c.opt_field("outcome")? is .Some(o) {
+        r.kind = o.str_or("kind", "?")?
+        r.name = o.opt_str("name")? ?? ""
+        if judged && r.kind == "error" {
+            r.out = o.opt_str("message")? ?? r.out.clone()
+            return
+        }
+    }
+    r.distinct = text_at(c, "distinct", "?")?
+    r.depth = text_at(c, "depth", "?")?
+    r.proved = text_at(c, "proved", "0")?
+    r.obligations = text_at(c, "obligations", "0")?
+    let open: Vec<str> = []
+    if judged && c.opt_field("unchecked")? is .Some(list) {
+        let at = list
+        if at.kind()? == .Array { while at.next_elem()? is .Some(e) { open.push(e.as_str()?.clone()) } }
+    }
+    if !open.is_empty() {
+        r.out = "unchecked: ${commas(open)}"
+        return
+    }
+    if judged && r.kind == "proved" && (r.obligations == "0" || r.obligations == "null") {
+        r.out = "empty proof scope"
+        return
+    }
+    if c.opt_field("trace")? is .Some(list) {
+        let at = list
+        if at.kind()? == .Array { while at.next_elem()? is .Some(e) { r.trace.push(record(e, m)?) } }
+    }
+    r.good = true
+}
+
+pub fn ask(s: Spock, verb: str, model: str, extra: [str]) -> Ran needs { std.sys.Process } fails { Stop } {
+    let judged = verb == "check" || verb == "prove"
+    let cmd = std.sys.command(s.bin)
+    cmd.args = [verb.clone(), base(s.spec)]
+    for x in extra { cmd.args.push(x.clone()) }
+    if judged { cmd.args.push("--no-cache") }
+    if !model.is_empty() { for x in ["--model", model.clone()] { cmd.args.push(x.clone()) } }
+    cmd.args.push("--json")
+    // A known violation must still fail as a proposed fix.
+    if judged { cmd.args.push("--ignore-expect") }
+    cmd.cwd = folder(s.spec)
+    cmd.timeout_ns = s.timeout * 1000000000
+    let o = start(cmd)?
+    let e = ended(o)
+    let r = Ran { code: e.code, out: e.out.clone(), ms: e.ms }
+    if e.code is .Some(_) && !o.stdout.trim().is_empty() {
+        read_answer(mut r, o.stdout, s.map_, judged) catch { std.json.Bad { .. } => { r.good = false } }
+    }
+    r
+}
+
+fn num(code: Option<u8>) -> str { if code is .Some(c) { "$c" } else { "None" } }
+
+pub struct Conform { pub es: str, pub spec: str, pub cfg: str, pub timeout: u64 }
+
+pub fn conform(c: Conform, trace: str) -> Ended needs { std.sys.Process } fails { Stop } {
+    let cmd = std.sys.command(c.es)
+    cmd.args = ["conform", "-trace", trace.clone(), "-config", c.cfg.clone(), base(c.spec)]
+    cmd.cwd = folder(c.spec)
+    cmd.timeout_ns = c.timeout * 1000000000
+    ended(start(cmd)?)
+}
+
+/// Replays a Spock counterexample: the current config must reproduce it and the fixed one reject it.
+/// Returns the exit code and the report.
+fn replay(c: Conform, fix: str, records: [str], file: str) -> (u8, Vec<str>) needs { std.sys.Fs, std.sys.Process } fails { Stop } {
+    save(file, "${std.text.join(records.to_vec(), "\n")}\n")?
+    let out: Vec<str> = []
+    let code: u8 = 0
+    let e = conform(c, file)?
+    let at = "  baseline (${base(c.cfg)}):"
+    let got = e.code ?? 255
+    if got == 12 { out.push("$at reproduces violation (exit 12, ${secs(e.ms)}s)") } else {
+        code = 1
+        if got == 0 { out.push("$at admitted without violation (exit 0) — expected exit 12") }
+        else if got == 20 { out.push("$at rejected trace (exit 20) — check --action-map / --fields\n${tail(e.out, 6)}") }
+        else { return (2, ["$at error (exit ${num(e.code)})\n${tail(e.out, 6)}"]) }
+    }
+    if fix.is_empty() { return (code, out) }
+    let f = conform(Conform { cfg: fix.clone(), ..c.clone() }, file)?
+    let label = "  fixed (${base(fix)}):"
+    let after_ = f.code ?? 255
+    if after_ == 20 { out.push("$label rejects counterexample (exit 20, ${secs(f.ms)}s)") }
+    else if after_ == 0 || after_ == 12 {
+        code = 1
+        out.push("$label still admits counterexample (exit $after_) — expected exit 20")
+    } else {
+        code = 2
+        out.push("$label error (exit ${num(f.code)})\n${tail(f.out, 6)}")
+    }
+    (code, out)
+}
+
+fn or_default(model: str) -> str { if model.is_empty() { "default" } else { model.clone() } }
+
+fn called(name: str) -> str { if name.is_empty() { "" } else { " ($name)" } }
+
+/// Exports a Spock counterexample and replays it.
+pub fn bridge(o: Opts, dir: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop } {
+    let s = Spock { bin: "", spec: absolute(o.rest[0]), timeout: o.timeout, map_: Mapping { actions: action_map(o.action_map)?, fields: name_list(o.fields) } }
+    let spec = absolute(o.rest[1])
+    s.bin = spock()?
+    let es = everystate()?
+    let r = ask(s, "check", o.model, [])?
+    if !r.good {
+        std.sys.Stdio.eprintln("spock check failed (exit ${num(r.code)}):\n${tail(r.out, 25)}")
+        return 2
+    }
+    say("bridge (${base(s.spec)} [${or_default(o.model)}] -> ${base(spec)}): spock ${r.kind}${called(r.name)}, ${r.trace.len()} states (${secs(r.ms)}s)")
+    if r.trace.is_empty() {
+        say("  no counterexample trace to replay")
+        return if r.code == .Some(0) { 0 } else { 1 }
+    }
+    let file = if o.out.is_empty() { "$dir/bridge.jsonl" } else { absolute(o.out) }
+    let done = replay(Conform { es, spec: spec.clone(), cfg: config_of(o, spec), timeout: o.timeout }, fix_of(o), r.trace, file)?
+    if !o.out.is_empty() && done.0 != 2 { say("  trace: $file (${r.trace.len()} lines)") }
+    say(std.text.join(done.1, "\n"))
+    done.0
+}
+
+fn tried(mut all: bool, e: Option<u8>, want: u8, ms: u64, good: str) -> str {
+    if e == .Some(want) { return "$good (exit $want) (${secs(ms)}s)" }
+    all = false
+    "unexpected exit ${num(e)} (${secs(ms)}s)"
+}
+
+/// Checks recorded traces with both engines: a bad one must break the current model and be rejected by the fix.
+fn recorded(o: Opts, s: Spock, c: Conform, dir: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop } {
+    say("\n== 5. Recorded trace conformance ==")
+    let all = true
+    let cover: Vec<str> = []
+    let acts = name_list(o.require_actions)
+    let fields = name_list(o.require_fields)
+    if !acts.is_empty() { for x in ["--require-actions", std.text.join(acts, ",")] { cover.push(x.clone()) } }
+    if !fields.is_empty() { for x in ["--require-fields", std.text.join(fields, ",")] { cover.push(x.clone()) } }
+    let fix = fix_of(o)
+    if !o.trace.is_empty() {
+        let bad = absolute(o.trace)
+        let name = base(bad)
+        if !o.spock_model.is_empty() {
+            let r = ask(s, "trace", o.spock_model, [bad.clone()])?
+            say("  spock [${o.spock_model}] $name: ${tried(mut all, r.code, 12, r.ms, "breaks invariant")}")
+        }
+        if !o.spock_fix.is_empty() {
+            let args: Vec<str> = [bad.clone()]
+            for x in cover { args.push(x.clone()) }
+            let r = ask(s, "trace", o.spock_fix, args)?
+            say("  spock [${o.spock_fix}] $name: ${tried(mut all, r.code, 14, r.ms, "rejected")}")
+        }
+        let file = "$dir/bad.jsonl"
+        save(file, "${std.text.join(convert(read(bad)?, s.map_)?, "\n")}\n")?
+        let e = conform(c, file)?
+        say("  everystate [${base(c.cfg)}] $name: ${tried(mut all, e.code, 12, e.ms, "breaks invariant")}")
+        if !fix.is_empty() {
+            let f = conform(Conform { cfg: fix.clone(), ..c.clone() }, file)?
+            say("  everystate [${base(fix)}] $name: ${tried(mut all, f.code, 20, f.ms, "rejected")}")
+        }
+    }
+    if !o.good_trace.is_empty() {
+        let good = absolute(o.good_trace)
+        let name = base(good)
+        let model = if o.spock_fix.is_empty() { o.spock_model.clone() } else { o.spock_fix.clone() }
+        let args: Vec<str> = [good.clone()]
+        for x in cover { args.push(x.clone()) }
+        let r = ask(s, "trace", model, args)?
+        say("  spock [${or_default(model)}] $name: ${tried(mut all, r.code, 0, r.ms, "matches")}")
+        let file = "$dir/good.jsonl"
+        save(file, "${std.text.join(convert(read(good)?, s.map_)?, "\n")}\n")?
+        let cfg = if fix.is_empty() { c.cfg.clone() } else { fix.clone() }
+        let e = conform(Conform { cfg: cfg.clone(), ..c.clone() }, file)?
+        say("  everystate [${base(cfg)}] $name: ${tried(mut all, e.code, 0, e.ms, "conforms")}")
+    }
+    if all { 0 } else { 1 }
+}
+
+/// Spock check and proof, the counterexample bridge, the everystate check with the chart, and recorded traces.
+pub fn pipeline(o: Opts, dir: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Stop } {
+    let spec = absolute(o.rest[0])
+    let s = Spock { bin: "", spec: absolute(o.spock), timeout: o.timeout, map_: Mapping { actions: action_map(o.action_map)?, fields: name_list(o.fields) } }
+    let cfg = config_of(o, spec)
+    let fix = fix_of(o)
+    require_coverage(cfg, fix, o.require_rule)?
+    s.bin = spock()?
+    let es = everystate()?
+    let codes: Vec<u8> = []
+    say("== 1. Spock check ($SPOCK_ENGINE) ==")
+    let now = ask(s, "check", o.spock_model, [])?
+    if !now.good {
+        say("  current (${or_default(o.spock_model)}): error (exit ${num(now.code)})\n${tail(now.out, 25)}")
+        return 2
+    }
+    say("  current (${or_default(o.spock_model)}): ${now.kind}${called(now.name)} · ${now.distinct} distinct states, depth ${now.depth} (${secs(now.ms)}s)")
+    let last = now.code
+    if !o.spock_fix.is_empty() {
+        let r = ask(s, "check", o.spock_fix, [])?
+        if !r.good {
+            say("  fixed (${o.spock_fix}): error (exit ${num(r.code)})\n${tail(r.out, 25)}")
+            return 2
+        }
+        say("  fixed (${o.spock_fix}): ${r.kind} · ${r.distinct} distinct states, depth ${r.depth} (${secs(r.ms)}s)")
+        last = r.code
+    }
+    codes.push(if last == .Some(0) { 0 } else { 1 })
+    if !o.spock_prove.is_empty() {
+        say("\n== 2. Spock prove (${o.spock_prove}) ==")
+        // Z3 closes some obligations that the built-in solver leaves unknown.
+        let solver = if which("z3")? is .Some(_) { "z3" } else { "native" }
+        let r = ask(s, "prove", o.spock_prove, ["--solver", solver.clone()])?
+        if r.good {
+            say("  ${o.spock_prove}: ${r.kind} · ${r.proved}/${r.obligations} obligations · $solver solver (${secs(r.ms)}s)")
+            if r.kind == "unknown" && solver == "native" { say("  unknown is not a violation: install z3 and rerun to try the open obligations") }
+            codes.push(if r.code == .Some(0) { 0 } else { 1 })
+        } else {
+            say("  ${o.spock_prove}: error (exit ${num(r.code)})\n${tail(r.out, 25)}")
+            codes.push(2)
+        }
+    }
+    let c = Conform { es: es.clone(), spec: spec.clone(), cfg: cfg.clone(), timeout: o.timeout }
+    if !now.trace.is_empty() {
+        say("\n== 3. Spock -> EveryState bridge ==")
+        let done = replay(c, fix, now.trace, "$dir/bridge.jsonl")?
+        say(std.text.join(done.1, "\n"))
+        codes.push(done.0)
+    }
+    say("\n== 4. EveryState check ($ENGINE) ==")
+    codes.push(check_and_draw(o, Job { es, spec, cfg, chart: o.chart.clone(), timeout: o.timeout, limit: o.graph_limit }, dir)?)
+    if !o.trace.is_empty() || !o.good_trace.is_empty() { codes.push(recorded(o, s, c, dir)?) }
+    let passed: u64 = 0
+    let err = false
+    for x in codes {
+        if x == 0 { passed += 1 }
+        if x == 2 { err = true }
+    }
+    let all = passed == codes.len()
+    say("\npipeline: ${if all { "PASS" } else { "FAIL" }} · $SPOCK_ENGINE + $ENGINE · $passed/${codes.len()} stages ok")
+    if err { 2 } else if all { 0 } else { 1 }
+}

@@ -1,0 +1,6 @@
+Package {
+    name: "cowt_cli"
+    version: "0.1.0"
+    entry: "cowt_cli.main"
+    ffi: Ffi { symbols: ["clonefile"] }
+}

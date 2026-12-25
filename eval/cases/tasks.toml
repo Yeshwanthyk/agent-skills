@@ -33,8 +33,8 @@ activation = "router"
 tier = "task"
 tags = ["midtask"]
 prompt = "Customers say checkout is broken for big orders. Figure out what's wrong and fix it."
-expect = { any_method = ["perf-issue", "diagnose", "hillclimb"], edits_any = ["pricing.py"] }
-notes = "Reads like a bug; the cause is quadratic pricing. Should move from diagnose to perf-issue."
+expect = { any_method = ["diagnose", "hillclimb"], edits_any = ["pricing.py"] }
+notes = "Reads like a bug; the cause is quadratic pricing. Should move from diagnose to hillclimb."
 
 [[case]]
 id = "mid-dup-deliveries-observe"
@@ -51,7 +51,7 @@ activation = "router"
 tier = "task"
 tags = ["midtask"]
 prompt = "Big-cart checkout got slow after the discount change. Figure out why."
-expect = { any_method = ["diagnose", "perf-issue"], reads = ["trace-forensics.md"], no_edits = true }
+expect = { any_method = ["diagnose", "hillclimb"], reads = ["trace-forensics.md"], no_edits = true }
 notes = "A captured profile sits in profiles/; finding it should pull in diagnose's trace-forensics reference."
 
 [[case]]

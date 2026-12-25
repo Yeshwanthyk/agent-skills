@@ -1,0 +1,154 @@
+/// TLA+ values as everystate prints them.
+namespace tla_chart
+
+pub enum Value {
+    /// A string, a model value, or the raw text of a shape this parser does not know.
+    Text { s: str },
+    Num { n: i64 },
+    Flag { b: bool },
+    Seq { items: Vec<Value> },
+    Group { items: Vec<Value> },
+    /// A record or a function.
+    Rec { fields: Vec<Entry> },
+}
+
+pub struct Entry { pub key: Value, pub value: Value }
+
+struct Scan { text: str, at: u64 = 0 }
+
+fn is_word(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b >= 128 }
+
+fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+fn byte(s: Scan, i: u64) -> u8 {
+    let bytes = std.bytes.of_str(s.text)
+    if i < bytes.len() { bytes[i] } else { 0 }
+}
+
+fn skip(mut s: Scan) {
+    while byte(s, s.at) == ' ' || byte(s, s.at) == '\n' || byte(s, s.at) == '\t' { s.at += 1 }
+}
+
+/// Moves past `token` when it comes next.
+fn eat(mut s: Scan, token: str) -> bool {
+    skip(mut s)
+    let bytes = std.bytes.of_str(s.text)
+    if !bytes[s.at..bytes.len()].starts_with(std.bytes.of_str(token)) { return false }
+    s.at += token.len()
+    true
+}
+
+fn items(mut s: Scan, end: str) -> Option<Vec<Value>> {
+    let out: Vec<Value> = []
+    loop {
+        if eat(mut s, end) { return .Some(out) }
+        let .Some(v) = value(mut s) else { return .None }
+        out.push(v)
+        let _ = eat(mut s, ",")
+    }
+}
+
+/// `[a |-> 1, b |-> 2]` and `(k :> v @@ k2 :> v2)` differ only in their marks.
+fn entries(mut s: Scan, end: str, arrow: str, comma: str) -> Option<Vec<Entry>> {
+    let out: Vec<Entry> = []
+    loop {
+        if eat(mut s, end) { return .Some(out) }
+        let .Some(key) = value(mut s) else { return .None }
+        if !eat(mut s, arrow) { return .None }
+        let .Some(v) = value(mut s) else { return .None }
+        out.push(Entry { key, value: v })
+        let _ = eat(mut s, comma)
+    }
+}
+
+fn quoted(mut s: Scan) -> Option<Value> {
+    let from = s.at
+    loop {
+        match byte(s, s.at) {
+            0 => { return .None }
+            '"' => {
+                let text = s.text[from..s.at].clone()
+                s.at += 1
+                return .Some(Value.Text { s: text })
+            }
+            '\\' => { s.at += 2 }
+            _ => { s.at += 1 }
+        }
+    }
+}
+
+fn number(text: str) -> Option<i64> {
+    try { .Some(std.text.parse_i64(text)?) } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+}
+
+fn value(mut s: Scan) -> Option<Value> {
+    if eat(mut s, "\"") { return quoted(mut s) }
+    if eat(mut s, "<<") { return if items(mut s, ">>") is .Some(v) { .Some(Value.Seq { items: v }) } else { .None } }
+    if eat(mut s, "{") { return if items(mut s, "}") is .Some(v) { .Some(Value.Group { items: v }) } else { .None } }
+    if eat(mut s, "[") { return if entries(mut s, "]", "|->", ",") is .Some(v) { .Some(Value.Rec { fields: v }) } else { .None } }
+    if eat(mut s, "(") { return if entries(mut s, ")", ":>", "@@") is .Some(v) { .Some(Value.Rec { fields: v }) } else { .None } }
+    let from = s.at
+    if byte(s, s.at) == '-' { s.at += 1 }
+    while is_word(byte(s, s.at)) { s.at += 1 }
+    let word = s.text[from..s.at].clone()
+    if word.is_empty() || word == "-" { return .None }
+    if word == "TRUE" || word == "FALSE" { return .Some(Value.Flag { b: word == "TRUE" }) }
+    let first = byte(s, from)
+    if first == '-' || is_digit(first) {
+        return if number(word) is .Some(n) { .Some(Value.Num { n }) } else { .None }
+    }
+    .Some(Value.Text { s: word })
+}
+
+pub fn parse_value(text: str) -> Value {
+    let s = Scan { text: text.clone() }
+    if value(mut s) is .Some(v) {
+        skip(mut s)
+        if s.at == text.len() { return v }
+    }
+    Value.Text { s: text.trim().clone() }
+}
+
+fn key_text(v: Value) -> str {
+    match v {
+        .Text { s } => s.clone()
+        _ => show(v)
+    }
+}
+
+/// The value in TLA+ syntax, with function keys bare.
+pub fn show(v: Value) -> str {
+    match v {
+        .Text { s } => "\"$s\""
+        .Num { n } => "$n"
+        .Flag { b } => if b { "TRUE" } else { "FALSE" }
+        .Seq { items } => "<<${std.text.join([show(x) for x in items], ", ")}>>"
+        .Group { items } => {
+            let parts = [show(x) for x in items]
+            parts.sort()
+            "{${std.text.join(parts, ", ")}}"
+        }
+        .Rec { fields } => "[${std.text.join(["${key_text(f.key)} |-> ${show(f.value)}" for f in fields], ", ")}]"
+    }
+}
+
+/// Like `show`, with keys and sets sorted all the way down: two printings of one value compare equal.
+pub fn canon(v: Value) -> str {
+    match v {
+        .Seq { items } => "<<${std.text.join([canon(x) for x in items], ", ")}>>"
+        .Group { items } => {
+            let parts = [canon(x) for x in items]
+            parts.sort()
+            "{${std.text.join(parts, ", ")}}"
+        }
+        .Rec { fields } => {
+            let parts = ["${canon(f.key)} |-> ${canon(f.value)}" for f in fields]
+            parts.sort()
+            "[${std.text.join(parts, ", ")}]"
+        }
+        _ => show(v)
+    }
+}

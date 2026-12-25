@@ -1,0 +1,97 @@
+/// The block `cowt init` keeps in a repo's post-checkout hook, so every `git worktree add` seeds.
+namespace cowt_cli
+
+const BEGIN: str = "# >>> cowt >>>"
+const END: str = "# <<< cowt <<<"
+
+/// The post-checkout file this repo's git actually runs.
+pub fn trigger_file(main: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let found = git(main, ["rev-parse", "--path-format=absolute", "--git-path", "hooks"]) ?? ""
+    let dir = found.trim().clone()
+    // husky and vite-hooks: hooksPath is <dir>/_ holding stubs that run <dir>/<hook>
+    if dir.ends_with("/_") && is_file("$dir/h") { dir = dir[0..dir.len() - 2].clone() }
+    "$dir/post-checkout"
+}
+
+pub fn has_block(hook: str) -> bool { hook.lines().contains(BEGIN) }
+
+pub fn without_block(hook: str) -> str {
+    let out: Vec<str> = []
+    let inside = false
+    for line in hook.split("\n") {
+        if line == BEGIN { inside = true } else if line == END { inside = false } else if !inside { out.push(line.clone()) }
+    }
+    std.text.join(out, "\n")
+}
+
+/// The hook with one up-to-date block, right after any `#!` line so an `exec` further down cannot skip it.
+pub fn with_block(hook: str, cowt: str) -> str {
+    let block = "$BEGIN\n# Seeds new linked worktrees with copy-on-write deps. Remove with: cowt uninit\nif [ -x \"$cowt\" ]; then \"$cowt\" hook post-checkout \"$$@\" || true; fi\n$END\n"
+    let old = without_block(hook)
+    if old == "" { return "#!/bin/sh\n$block" }
+    if !old.starts_with("#!") { return "$block$old" }
+    let (shebang, rest) = cut(old, "\n")
+    "$shebang\n$block$rest"
+}
+
+/// Whether nothing but a `#!` line and blank lines is left.
+pub fn is_spent(hook: str) -> bool { !hook.lines().any({ l => l.trim() != "" && !l.starts_with("#!") }) }
+
+/// Writes in place, keeping the file's mode and any link to it.
+fn save(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, [b for b in std.bytes.of_str(text)])?
+}
+
+/// The text of a file cowt is about to rewrite; "" when there is none yet, a failure when it is not text.
+fn editable(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !present(path) { return "" }
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.Malformed { .. } => fail std.sys.io(.Invalid, path)
+        std.sys.IoError { kind, path: at } => fail std.sys.io(kind, at)
+    }
+}
+
+/// Hides a hook file cowt created inside the checkout from git status, or stops hiding it.
+fn hide(r: Repo, file: str, on: bool) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let main = r.main()
+    if !file.starts_with("$main/") || file.starts_with("${r.common}/") { return }
+    let line = file[main.len()..file.len()]
+    let exclude = "${r.common}/info/exclude"
+    let old = editable(exclude)?
+    let listed = old.lines().contains(line)
+    if on == listed { return }
+    if on {
+        if git(main, ["ls-files", "--error-unmatch", line[1..line.len()].clone()]) is .Some(_) { return }
+        std.sys.Fs.make_dir_all("${r.common}/info")?
+        let gap = if old == "" || old.ends_with("\n") { "" } else { "\n" }
+        save(exclude, "$old$gap$line\n")?
+    } else {
+        save(exclude, std.text.join([l.clone() for l in old.split("\n") if l != line], "\n"))?
+    }
+}
+
+pub fn init(r: Repo, cowt: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let file = trigger_file(r.main())
+    std.sys.Fs.make_dir_all(parent_of(file))?
+    save(file, with_block(editable(file)?, cowt))?
+    let _ = output("chmod", ["+x", file.clone()])
+    hide(r, file, true)?
+    say("init ${r.main()} -> $file")
+}
+
+pub fn uninit(r: Repo) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let file = trigger_file(r.main())
+    let old = text_of(file)
+    if !has_block(old) {
+        say("not initialized: ${r.main()}")
+        return
+    }
+    let rest = without_block(old)
+    if is_spent(rest) {
+        std.sys.Fs.remove(file)?
+        hide(r, file, false)?
+    } else {
+        save(file, rest)?
+    }
+    say("uninit ${r.main()}")
+}

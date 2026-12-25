@@ -1,0 +1,108 @@
+/// `skills eval new`: the cases added or changed since a git ref, whether they cover the methods that
+/// changed with them, and the commands that run them.
+namespace skills_tool
+
+fn git(args: Vec<str>) -> str needs { std.sys.Env, std.sys.Process } fails { Stop } { output("git", args, repo())? }
+
+/// The cases as they were at `ref`. Files today's reader refuses are left out, so their cases count as changed.
+fn cases_at(r: str) -> Vec<Case> needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Stop } {
+    let out: Vec<Case> = []
+    for name in git(["ls-tree", "--name-only", "$r:eval/cases"])?.lines() {
+        if !name.ends_with(".toml") { continue }
+        let text = git(["show", "$r:eval/cases/$name"])?
+        try { for c in cases_in(stem(name), text)? { out.push(c.clone()) } } catch { Stop { msg } => { std.sys.Stdio.eprintln("at $r, $msg; its cases count as new") } }
+    }
+    out
+}
+
+/// The skill or playbook a file under `skills/` belongs to.
+fn method_of(path: str) -> Option<str> {
+    let parts: Vec<str> = [p.clone() for p in path.split("/")]
+    if parts.len() < 3 { return .None }
+    if parts[1] == ROUTER && parts.len() > 3 && parts[2] == "playbooks" { .Some(stem(parts[3])) } else { .Some(parts[1].clone()) }
+}
+
+fn expected(c: Case) -> Vec<str> {
+    let out: Vec<str> = []
+    for key in ["methods", "any_method", "not_methods"] { for m in words(field(c.expect, key)) { add_new(mut out, m) } }
+    out.sort()
+    out
+}
+
+/// Whether only the user can start this skill.
+fn on_request(method: str) -> bool needs { std.sys.Env, std.sys.Fs } fails { Stop } {
+    let path = "${repo()}/skills/$method/SKILL.md"
+    is_file(path) && frontmatter(read(path)?, "disable-model-invocation") == "true"
+}
+
+fn ids(cases: Vec<Case>) -> str { joined([c.id.clone() for c in cases], " ") }
+
+/// What to print, and whether every changed method has a case.
+pub fn select(base: str, only_ids: bool) -> (str, bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop } {
+    let rev = git(["rev-parse", "--verify", "--short", base.clone()])?.trim().clone()
+    if rev == "" { stop("unknown ref: $base")? }
+    let old: Map<str, str> = Map.new()
+    for c in cases_at(base)? { old.insert(c.id.clone(), c.canon.clone()) }
+    let picks: Vec<Case> = []
+    for c in all_cases()? { if (old.lookup(c.id) ?? "") != c.canon { picks.push(c.clone()) } }
+    if only_ids { return ("${ids(picks)}\n", true) }
+
+    let files: Vec<str> = []
+    for f in git(["diff", "--name-only", base.clone(), "--", "skills"])?.lines() { add_new(mut files, f) }
+    for f in git(["ls-files", "--others", "--exclude-standard", "--", "skills"])?.lines() { add_new(mut files, f) }
+    files.sort()
+    let methods: Vec<str> = []
+    for f in files { if method_of(f) is .Some(m) { add_new(mut methods, m) } }
+    methods.sort()
+
+    let out = "base $base ($rev)  repo ${repo()}\n\nSELECTED\n"
+    if picks.is_empty() { out.push("  none: no case was added or changed since the base\n") }
+    for c in picks {
+        let want = expected(c)
+        out.push("  ${pad(c.id, 40)} ${pad(if old.contains(c.id) { "changed" } else { "new" }, 8)} file=${pad(c.file, 10)} activation=${pad(c.activation, 7)} expects=${if want.is_empty() { "-" } else { listed(want) }}\n")
+    }
+
+    out.push("\nCOVERAGE (changed methods)\n")
+    let covered = true
+    for m in methods {
+        let hit: Vec<str> = [c.id.clone() for c in picks if if m == ROUTER { c.activation == "router" } else { expected(c).contains(m) }]
+        if m == ROUTER && hit.is_empty() && !picks.is_empty() { hit.push("any case run with --activation router") }
+        if hit.is_empty() { covered = false }
+        out.push("  ${if hit.is_empty() { "GAP" } else { "ok " }} ${pad(m, 24)} ${if hit.is_empty() { "no selected case expects it" } else { joined(hit, ", ") }}\n")
+    }
+
+    out.push("\nREADS (changed reference files)\n")
+    let any = false
+    for f in files {
+        if f.ends_with("/SKILL.md") { continue }
+        any = true
+        let key = f["skills/".len()..f.len()].clone()
+        let hit: Vec<str> = [c.id.clone() for c in picks if mentions(key, words(field(c.expect, "reads")))]
+        out.push("  ${if hit.is_empty() { "none" } else { "ok  " }} ${pad(key, 60)} ${if hit.is_empty() { "reached only if the agent chooses to" } else { joined(hit, ", ") }}\n")
+    }
+    if !any { out.push("  none\n") }
+
+    out.push("\nWARN\n")
+    let warned = false
+    for c in picks {
+        let need: Vec<str> = []
+        for m in words(field(c.expect, "methods")) { if on_request(m)? { need.push(m.clone()) } }
+        need.sort()
+        if !need.is_empty() && c.activation != "router" {
+            warned = true
+            out.push("  ${c.id}: expects user-invoked ${listed(need)}; passes only under --activation router\n")
+        }
+        if !methods.is_empty() && shared(expected(c), methods).is_empty() {
+            warned = true
+            out.push("  ${c.id}: expects none of the changed methods (regression guard, not coverage)\n")
+        }
+    }
+    if !warned { out.push("  none\n") }
+
+    out.push("\nRUN\n")
+    if !picks.is_empty() {
+        for mode in ["router", "plain"] { out.push("  scripts/skills eval run --only ${ids(picks)} --activation ${pad(mode, 6)} --repeat 3 --label new-$mode\n") }
+        out.push("  scripts/skills eval report\n")
+    }
+    (out, covered)
+}

@@ -1,0 +1,129 @@
+/// Checks the `@path:line` citations and backtick fragments of a viz file against real files.
+namespace viz_cli
+
+@derive(std.Json)
+struct Ref {
+    kind: str = "",
+    section: str = "",
+    id: str = "",
+    n: Option<i64> = .None,
+    st: Option<str> = .None,
+    r#ref: str = "",
+    details: Vec<str> = [],
+}
+
+@derive(std.Json)
+struct Doc { base: str = "", errors: Vec<str> = [], refs: Vec<Ref> = [] }
+
+/// A cited place: a file and, when given, its first and last line.
+@derive(std.Eq, std.Show)
+pub struct Place { pub path: str, pub lines: Option<(u64, u64)> }
+
+fn number(s: str) -> Option<u64> { try { .Some(std.num.parse_u64(s)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None } }
+
+/// Reads `path`, `path:3` or `path:3-9`.
+pub fn place(text: str) -> Place {
+    if cut_last(text, ":") is .Some((path, tail)) {
+        if !path.is_empty() {
+            if number(tail) is .Some(n) { return Place { path, lines: .Some((n, n)) } }
+            if cut(tail, "-") is .Some((a, b)) {
+                if number(a) is .Some(from) { if number(b) is .Some(to) { return Place { path, lines: .Some((from, to)) } } }
+            }
+        }
+    }
+    Place { path: text.clone(), lines: .None }
+}
+
+/// Text without spaces and with every quote mark the same, so a citation survives reformatting.
+/// Follows thimble's evidence check (safety-research/thimble, Apache-2.0).
+pub fn normalized(text: str) -> str {
+    let out = std.text.Builder.new()
+    for c in text.chars() {
+        if c == ' ' || (c >= 9 && c <= 13) || c == 0xa0 { continue }
+        if c == '"' || c == '`' || c == 0x2018 || c == 0x2019 || c == 0x201c || c == 0x201d { out.push_str("'") } else { out.push_char(c) }
+    }
+    out.finish()
+}
+
+/// The parts of `detail` between pairs of backticks.
+fn fragments(detail: str) -> Vec<str> {
+    let parts = detail.split("`")
+    let out: Vec<str> = []
+    let i: u64 = 1
+    while i + 1 < parts.len() {
+        if !parts[i].is_empty() { out.push(parts[i].clone()) }
+        i += 2
+    }
+    out
+}
+
+/// How far a citation's line may have drifted before its fragments no longer count.
+const DRIFT: u64 = 5
+
+/// What is wrong with a cited place, or the lines around it.
+enum Cited { Bad { why: str }, Lines { text: str } }
+
+fn cited(base: str, r: str, root: str) -> Cited needs { std.sys.Fs } {
+    let p = place(r)
+    let full = std.path.normalize(std.path.join(root, "$base${p.path}"))
+    if !(std.sys.Fs.exists(full) ?? false) { return .Bad { why: "file missing: $full" } }
+    let real = try { std.sys.Fs.resolve(full)? } catch {
+        std.sys.IoError { .. } => { return .Bad { why: "cannot read file: $full" } }
+    }
+    if real != root && !real.starts_with("$root/") { return .Bad { why: "outside --root: $real" } }
+    let text = try { std.sys.Fs.read_text(real)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => { return .Bad { why: "cannot read file: $real" } } }
+    let lines = text.lines()
+    let .Some((from, to)) = p.lines else { return .Lines { text } }
+    let n = lines.len()
+    if to > n { return .Bad { why: "line $to beyond file length $n" } }
+    if from < 1 || to < from { return .Bad { why: "invalid line range" } }
+    let first = if from > DRIFT + 1 { from - 1 - DRIFT } else { 0 }
+    let last = std.num.min(n, to + DRIFT)
+    .Lines { text: std.text.join(lines.slice(first, last), "\n") }
+}
+
+/// What the citation check found; `failed` when a file or line does not exist or the file does not parse.
+pub struct Report { pub text: str, pub failed: bool }
+
+/// Checks every citation in `src`. Missing files and lines fail; missing fragments only warn.
+pub fn check_refs(src: str, root: str) -> Report needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop } {
+    let r = run("node", [skill("scripts/parse.cjs"), "refs", src.clone()])?
+    if !r.stderr.is_empty() { std.sys.Stdio.eprintln(r.stderr.trim()) }
+    if r.stdout.is_empty() { return Report { text: "", failed: true } }
+    let out = ""
+    let doc = try { std.json.decode<Doc>(r.stdout)? } catch { std.json.Bad { .. } => { fail Stop { msg: "parse.cjs: unexpected output" } } }
+    let base_dir = try { std.sys.Fs.resolve(root)? } catch { std.sys.IoError { .. } => { fail Stop { msg: "--root $root: no such folder" } } }
+    for e in doc.errors { out.push("$e\n") }
+    let errors = doc.errors.len()
+    let warnings: u64 = 0
+    let marked: Set<str> = Set.new()
+    for x in doc.refs {
+        let label = "${x.kind} ${x.id} (${x.section})"
+        let failed = false
+        match cited(doc.base, x.r#ref, base_dir) {
+            .Bad { why } => {
+                out.push("error: $label: @${x.r#ref}: $why\n")
+                errors += 1
+                failed = true
+            }
+            .Lines { text } => {
+                let hay = normalized(text)
+                for d in x.details {
+                    for f in fragments(d) {
+                        if !hay.contains(normalized(f)) {
+                            out.push("warning: $label: @${x.r#ref}: missing fragment `$f`\n")
+                            warnings += 1
+                            failed = true
+                        }
+                    }
+                }
+            }
+        }
+        if failed && x.kind == "node" && x.st != .Some("unk") {
+            let line = if x.n is .Some(n) { n } else { 0 }
+            if marked.insert("$label $line") { out.push("warning: $label: should be ?\n") }
+        }
+    }
+    out.push("refs: ${doc.refs.len()} checked, $errors errors, $warnings fragment warnings")
+    Report { text: out, failed: errors > 0 || !ok(r) }
+}

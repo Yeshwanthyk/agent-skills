@@ -1,0 +1,83 @@
+/// Prints what a recap needs from a session's own log and from the live repo, small enough to read whole.
+namespace recap_cli
+
+const USAGE: str = r#"usage: recap [SESSION] [--all] [--no-pr]
+
+Prints what the user asked, what ran and how it ended, open questions, unfinished background work,
+and the current git and pull request state. Read-only.
+
+SESSION   an ID (or its start) or a .jsonl path; default is the session this shell belongs to
+--all     cover the whole session, not just the work since the message before this one
+--no-pr   skip GitHub
+
+Reads Claude Code, Codex, pi and OpenCode sessions."#
+
+pub struct Options { pub session: str = "", pub whole: bool = false, pub prs: bool = true }
+
+pub fn options(args: [str]) -> Option<Options> {
+    let o = Options {}
+    for a in args {
+        match a {
+            "--all" => { o.whole = true }
+            "--no-pr" => { o.prs = false }
+            _ => {
+                if a.starts_with("-") || o.session != "" { return .None }
+                o.session = a.clone()
+            }
+        }
+    }
+    .Some(o)
+}
+
+/// Reads a session, or says why it could not.
+fn Log.load(mut l: Log, place: Place) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match place {
+        .OpenCode { id } => if !l.read_opencode(id) { return "OpenCode's database gave no answer for $id" }
+        .File { path } => {
+            if path.ends_with(".zst") { return "$path is compressed; run `zstd -d -o FILE.jsonl $path`, then recap FILE.jsonl" }
+            l.child = path.contains("/subagents/")
+            try { l.read(path)? } catch { std.sys.IoError { .. } => { return "cannot read $path" } }
+        }
+    }
+    if l.host == "" { "that is not a session log" } else { "" }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(o) = options(std.os.args()) else {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+        let l = Log { whole: o.whole }
+        let .Some(place) = find(o.session) else {
+            std.sys.Stdio.eprintln(if o.session == "" { "recap: this shell names no session it can find; pass an ID or a .jsonl path" } else { "recap: no log found for ${o.session}${if is_opencode(o.session) { "; OpenCode sessions are read with sqlite3, which must be on PATH" } else { "" }}" })
+            return 1
+        }
+        let problem = l.load(place)
+        if problem != "" {
+            std.sys.Stdio.eprintln("recap: $problem")
+            return 1
+        }
+        l.close()
+        let s = l.span()
+        let places: Vec<str> = []
+        for i in 0..s.dirs.len() { note(mut places, s.dirs[s.dirs.len() - 1 - i]) }
+        for f in s.files { if f.starts_with("/") { note(mut places, std.path.parent(f) ?? "") } }
+        note(mut places, l.cwd)
+        let at = s.at.clone()
+        let repos: Vec<Repo> = [look(r, at) for r in roots(places)]
+        let refs: Vec<Ref> = []
+        if o.prs {
+            for r in repos { refs.push(Ref { dir: r.root.clone(), link: "" }) }
+            // The latest links matter most.
+            let from = if s.prs.len() > 4 { s.prs.len() - 4 } else { 0 }
+            for i in from..s.prs.len() { refs.push(Ref { dir: "", link: s.prs[i].clone() }) }
+        }
+        let lines = std.tasks.par_map_dynamic(refs, 1, pull_request)
+        let text = render(l, s, Live { repos: repos, prs: lines, refs: refs, asked: o.prs })
+        try {
+            std.sys.Stdio.write_out(std.bytes.of_str(text))?
+            0
+        } catch { std.sys.IoError { .. } => 1 }
+    }
+}

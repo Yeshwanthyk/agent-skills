@@ -6,9 +6,9 @@ Pick the worker for a spawn, `Agent`/`Task` call, or `pi -p` run from this table
 | --- | --- | --- |
 | scout, lint fix | Haiku 5.5 | Claude Code subagent. A scout locates and extracts: it returns paths, quotes and raw rows, and the parent does the counting, verdicts and drafting. |
 | scout, lint fix (from Pi or Codex) | GPT-6 Luna | Pi; in T3 Code, `delegate_task` on the pi provider |
-| implementation | Opus 5.5 | Claude Code |
-| verification, structure, slop-code and correction gates | Opus 5.5 | Claude Code |
-| design challenge, high-feedback review (run both) | Fable 5.1 | Claude Code subagent |
+| implementation | Opus 5.6 | Claude Code |
+| verification, structure, slop-code and correction gates | Opus 5.6 | Claude Code |
+| design challenge, high-feedback review (run both) | Fable 5.2 | Claude Code subagent |
 | design challenge, high-feedback review (run both) | GPT-6 Astra | Pi; in T3 Code, `delegate_task` on the pi provider so it shows in the sidebar |
 
 ## Pi

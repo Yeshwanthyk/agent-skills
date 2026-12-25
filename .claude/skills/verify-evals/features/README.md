@@ -1,6 +1,6 @@
 # verify-evals features
 
-Baseline: run from the repo root after `scripts/doctor.sh` passes. Runs need no shared state. Concurrent `skilleval run` invocations are safe, since each writes its own `eval/results/<timestamp>-…` directory and temp workspaces, but they share the harness account's rate limit.
+Baseline: run from the repo root after `scripts/doctor.sh` passes. Runs need no shared state. Concurrent `scripts/skills eval run` invocations are safe, since each writes its own `eval/results/<timestamp>-…` directory and temp workspaces, but they share the harness account's rate limit.
 
 Evidence lives in `eval/results/<run>/`, and nothing in cleanup removes it.
 

@@ -1,0 +1,5 @@
+Package {
+    name: "session_pull"
+    version: "0.1.0"
+    entry: "session_pull.main"
+}

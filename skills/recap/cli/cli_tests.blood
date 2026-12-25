@@ -1,0 +1,299 @@
+namespace recap_cli
+
+fn log_of(text: str, whole: bool) -> Log {
+    let l = Log { whole: whole }
+    for line in text.lines() { l.take(std.bytes.of_str(line)) }
+    move l
+}
+
+const CLAUDE: str = r#"{"type":"user","cwd":"/r","timestamp":"2026-01-01T10:00:00Z","message":{"role":"user","content":"fix the login bug"}}
+{"type":"assistant","cwd":"/r","timestamp":"2026-01-01T10:01:00Z","message":{"role":"assistant","content":[{"type":"text","text":"Looking."},{"type":"tool_use","id":"a","name":"Bash","input":{"command":"cargo test","description":"Run tests"}}]}}
+{"type":"user","cwd":"/r","timestamp":"2026-01-01T10:02:00Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"a","is_error":true,"content":"Exit code 101\n3 passed; 1 failed\nerror: test failed"}]}}
+{"type":"attachment","timestamp":"2026-01-01T10:02:30Z","attachment":{"type":"queued_command","prompt":"also check logout"}}
+{"type":"assistant","cwd":"/r","timestamp":"2026-01-01T10:03:00Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"b","name":"Edit","input":{"file_path":"/r/src/login.rs"}},{"type":"tool_use","id":"c","name":"Bash","input":{"command":"cd /r && cargo test"}},{"type":"tool_use","id":"d","name":"Bash","input":{"command":"make build","description":"Start the server","run_in_background":true}}]}}
+{"type":"user","cwd":"/r","timestamp":"2026-01-01T10:04:00Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"c","content":[{"type":"text","text":"4 passed\n\n"}]},{"type":"tool_result","tool_use_id":"b","content":"ok"},{"type":"tool_result","tool_use_id":"d","content":"Command running in background with ID: bg1. Output is being written to: /tmp/x"}]}}
+{"type":"assistant","cwd":"/r","timestamp":"2026-01-01T10:05:00Z","message":{"role":"assistant","content":[{"type":"text","text":"Fixed in https://github.com/o/r/pull/12."}]}}
+{"type":"user","isMeta":true,"timestamp":"2026-01-01T10:05:30Z","message":{"role":"user","content":"Base directory for this skill: /x"}}
+{"type":"user","isCompactSummary":true,"timestamp":"2026-01-01T10:05:40Z","message":{"role":"user","content":"This session is being continued from"}}
+not json
+{"type":"user","cwd":"/r","timestamp":"2026-01-01T10:06:00Z","message":{"role":"user","content":"recap"}}
+"#
+
+test "a span runs from the message that opened the last turn" {
+    let l = log_of(CLAUDE, false)
+    let s = l.span()
+    assert l.host == "claude" && l.bad_lines == 1
+    assert l.asks.len() == 3
+    // Sent while the agent worked, so it belongs to the turn already open.
+    assert !l.asks[1].opens && l.asks[2].opens
+    assert s.at == "2026-01-01T10:00:00Z"
+    assert s.calls == 4 && s.failed == 1
+    assert l.replied == "Fixed in https://github.com/o/r/pull/12."
+    assert s.files.len() == 1 && s.files[0] == "/r/src/login.rs"
+    assert s.prs.len() == 1 && s.prs[0] == "https://github.com/o/r/pull/12"
+}
+
+test "only the latest run of a check counts" {
+    let s = log_of(CLAUDE, false).span()
+    assert s.checks.len() == 2
+    let c = s.checks[0].clone()
+    assert c.name == "cargo test" && c.dir == "/r" && c.end == .Passed && c.proof == "4 passed"
+    assert s.checks[1].name == "make build" && s.checks[1].end == .Running
+}
+
+test "background work stays open until its end is reported" {
+    let l = log_of(CLAUDE, false)
+    assert l.jobs.len() == 1 && l.jobs[0].what == "Start the server" && l.jobs[0].status == ""
+    // A progress event carries no status.
+    l.take(std.bytes.of_str(r#"{"type":"queue-operation","operation":"enqueue","content":"<task-notification>\n<task-id>bg1</task-id>\n<event>line</event></task-notification>"}"#))
+    assert l.jobs[0].status == ""
+    l.take(std.bytes.of_str(r#"{"type":"queue-operation","operation":"enqueue","content":"<task-notification>\n<task-id>bg1</task-id>\n<status>failed</status></task-notification>"}"#))
+    assert l.jobs[0].status == "failed" && l.span().checks[1].end == .Failed
+    assert l.asks.len() == 3
+}
+
+test "a Codex answer closes its question and opens no turn" {
+    let l = log_of(CODEX, false)
+    l.take(std.bytes.of_str(r#"{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"text","text":"Which one?\n\nthe left"}]}}}"#))
+    assert l.asks.len() == 2 && l.questions[0].answer == "the left"
+}
+
+test "a worker's log opens with the brief it was sent" {
+    let note = "[T3 Code: the agent in T3 thread \"x\" sent this message, not the user.]\n\nReview the parser."
+    let l = Log { host: "pi" }
+    l.ask(note)
+    l.ask(note)
+    assert l.asks.len() == 1 && l.asks[0].text == "(from another agent) Review the parser."
+}
+
+test "output that quotes a background notice starts nothing" {
+    assert started_id("log:\nCommand running in background with ID: zz. Output") == ""
+    assert started_id("Command did not complete within its 120s timeout and was moved to the background (ID: b1). Out") == "b1"
+    assert started_id("Async agent launched successfully.\nagentId: a7 (internal ID)\n") == "a7"
+}
+
+const CODEX: str = r#"{"type":"session_meta","timestamp":"2026-01-01T10:00:00Z","payload":{"cwd":"/r"}}
+{"type":"event_msg","timestamp":"2026-01-01T10:00:01Z","payload":{"type":"item_completed","item":{"type":"UserMessage","id":"u","content":[{"type":"text","text":"ship it"}]}}}
+{"type":"event_msg","timestamp":"2026-01-01T10:00:02Z","payload":{"type":"item_completed","item":{"type":"CommandExecution","id":"e","command":["/bin/zsh","-lc","npm run typecheck"],"cwd":"file:///r/web","exit_code":2,"aggregated_output":"src/a.ts: error TS1\n"}}}
+{"type":"event_msg","timestamp":"2026-01-01T10:00:03Z","payload":{"type":"item_completed","item":{"type":"FileChange","id":"f","changes":{"/r/a.ts":{"type":"update"}}}}}
+{"type":"event_msg","timestamp":"2026-01-01T10:00:04Z","payload":{"type":"item_completed","item":{"type":"McpToolCall","id":"m","server":"t3","tool":"delegate_task","status":"completed","arguments":{"title":"Scout docs"},"result":{"Ok":{"content":[{"text":"{\"taskId\":\"node:1\",\"status\":\"running\"}"}]}}}}}
+{"type":"response_item","timestamp":"2026-01-01T10:00:05Z","payload":{"type":"function_call","name":"request_user_input_async","call_id":"q","arguments":"{\"questions\":[{\"title\":\"Which one?\"}]}"}}
+{"type":"event_msg","timestamp":"2026-01-01T10:00:06Z","payload":{"type":"item_completed","item":{"type":"AgentMessage","id":"g","content":[{"type":"Text","text":"Typecheck fails."}]}}}
+{"type":"event_msg","timestamp":"2026-01-01T10:00:07Z","payload":{"type":"item_completed","item":{"type":"UserMessage","id":"u2","content":[{"type":"text","text":"?"}]}}}
+"#
+
+test "reads a Codex log" {
+    let l = log_of(CODEX, false)
+    let s = l.span()
+    assert l.host == "codex" && l.cwd == "/r" && l.asks.len() == 2
+    assert s.calls == 3 && s.dirs[0] == "/r/web" && s.files[0] == "/r/a.ts"
+    assert s.checks[0].name == "npm typecheck" && s.checks[0].end == .Failed
+    assert s.checks[0].proof == "src/a.ts: error TS1"
+    assert l.questions[0].text == "Which one?" && l.questions[0].answer == ""
+    assert l.jobs[0].what == "Scout docs" && l.jobs[0].status == ""
+    l.take(std.bytes.of_str(r#"{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"text","text":"Delegated task node:1 (Scout docs) finished"}]}}}"#))
+    assert l.jobs[0].status == "finished" && l.asks.len() == 2
+}
+
+const PI: str = r#"{"type":"session","timestamp":"2026-01-01T10:00:00Z","cwd":"/r"}
+{"type":"message","timestamp":"2026-01-01T10:00:01Z","message":{"role":"user","content":[{"type":"text","text":"go"}]}}
+{"type":"message","timestamp":"2026-01-01T10:00:02Z","message":{"role":"assistant","content":[{"type":"toolCall","id":"1","name":"bash","arguments":{"command":"blood test"}},{"type":"toolCall","id":"2","name":"edit","arguments":{"path":"/r/x"}}]}}
+{"type":"message","timestamp":"2026-01-01T10:00:03Z","message":{"role":"toolResult","toolCallId":"1","isError":false,"content":[{"type":"text","text":"12 passed\ndone in 1s"}]}}
+"#
+
+test "reads a pi log" {
+    let l = log_of(PI, false)
+    let s = l.span()
+    assert l.host == "pi" && s.calls == 2 && s.files[0] == "/r/x"
+    assert s.checks[0].name == "blood test" && s.checks[0].proof == "12 passed"
+}
+
+test "--all keeps every turn in one span" {
+    let two = "$PI${r#"{"type":"message","timestamp":"2026-01-01T10:00:04Z","message":{"role":"assistant","content":[{"type":"text","text":"done"}]}}
+{"type":"message","timestamp":"2026-01-01T10:00:05Z","message":{"role":"user","content":"a"}}
+{"type":"message","timestamp":"2026-01-01T10:00:06Z","message":{"role":"assistant","content":[{"type":"text","text":"b"}]}}
+{"type":"message","timestamp":"2026-01-01T10:00:07Z","message":{"role":"user","content":"recap"}}
+"#}"
+    assert log_of(two, false).span().calls == 0
+    let s = log_of(two, true).span()
+    assert s.calls == 2 && s.at == "2026-01-01T10:00:01Z"
+}
+
+test "keeps the user's words and drops what a host added" {
+    assert typed("<system-reminder>\nx\n</system-reminder>hello") == "hello"
+    assert typed("<task-notification>\n<task-id>1</task-id>") == ""
+    assert typed("Tool loaded.") == ""
+    assert typed("# Files mentioned by the user:\n## a.png: /x\n\n## My request for Codex:\nmake it dark") == "make it dark"
+    assert typed("<command-name>/recap</command-name>\n<command-args>all</command-args>") == "/recap all"
+    let quoted = "[assistant-quote-1] also this\n\n<assistant_citations>\nThe following\n[\n  {\"id\":\"q\",\"citation\":{\"text\":\"39 MB\",\"comment\":\"too big?\"}}\n]\n</assistant_citations>"
+    assert typed(quoted) == "too big? (on “39 MB”)\nalso this"
+}
+
+fn named(cmd: str) -> str {
+    let names: Vec<str> = [f.name.clone() for f in checks_in(cmd, "/r")]
+    std.text.join(names, " · ")
+}
+
+/// Whether the last check in a command keeps its own exit status.
+fn kept(cmd: str) -> bool {
+    let f = checks_in(cmd, "/r")
+    f[f.len() - 1].shown
+}
+
+test "names the checks in a command" {
+    assert named("cd a && PATH=x blood check 2>&1 | head; blood lint") == "blood check · blood lint"
+    assert named("npm run test:unit") == "npm test:unit"
+    assert named("./scripts/proof.sh --real x") == "proof.sh"
+    assert named("scripts/skills eval lint") == "skills lint"
+    assert named("bash .claude/skills/v/scripts/doctor.sh") == "bash doctor.sh"
+    assert named("npx -y tsc --noEmit") == "npx tsc"
+    assert named("cat test.txt; git log; grep test a; ls tests/; git checkout x") == ""
+    assert named("python3 - <<'E'\ncargo test\nE\ngo vet ./...") == "go vet"
+    assert named("rg 'a|bin/x test' . # don't run cargo test\nmake check") == "make check"
+}
+
+test "knows when a check's exit status was hidden" {
+    assert kept("cargo test") && kept("cd x && cargo test 2>&1") && kept("a; cargo test && b")
+    assert !kept("cargo test | tail") && !kept("cargo test; echo done") && !kept("cargo test || true")
+    assert kept("set -euo pipefail\ncargo test | tail\necho done")
+    let f = checks_in("cd web && npm test; cd /y; npm test", "/r")
+    assert f[0].dir == "/r/web" && f[1].dir == "/y"
+}
+
+test "evidence prefers a failure, and skips lines that only mention one" {
+    assert evidence("error: 1 definition(s) refused\nok: 3 passed") == "error: 1 definition(s) refused"
+    assert evidence("12 passed, 0 failed\nfn x() fails { Bad } {") == "12 passed, 0 failed"
+    assert evidence("passed=14 failed=0\ndone") == "passed=14 failed=0"
+    assert evidence("passed=13 failed=1\nok") == "passed=13 failed=1"
+    assert evidence("a\nb") == "no verdict in the output; it ends: b"
+}
+
+test "secrets are removed before the cut" {
+    assert safe("token=abcdefgh12345 done", 80) == "token=[REDACTED] done"
+    assert safe("mail me@example.com", 80) == "mail [REDACTED]"
+    assert safe("use sk-abcdefghijklmnopqrstuvwxyz0123456789", 12) == "use [REDACTE…"
+    assert clip("héllo wörld", 2) == "h…"
+    assert safe(r#"x\nsk-abcdefghijklmnop1234"#, 80) == r#"x\n[REDACTED]"#
+    assert safe("key-ghp_abcdefghijklmnop1234", 80) == "key-[REDACTED]"
+    assert safe("run_npm_install_everything", 80) == "run_npm_install_everything"
+}
+
+const BITS: [str; 24] = ["cargo test", " && ", " | ", ";", "\n", "'", "\"", "\\", "<<EOF", "EOF", "#", "$$(", ")", "cd /r", " ", "é", "…", "sk-abcdefghijklmnop1234", "TOKEN=", "a@b.co", "npm run lint", "2>&1", "-", "/"]
+
+/// Shell-like text from a random tape. Search further with `blood test cli_tests.blood --fuzz 20s`.
+fn soup(mut t: std.Tape, most: u64) -> str {
+    let out = ""
+    for _ in 0..t.pick(most) { out.push(BITS[t.pick(BITS.len())]) }
+    out
+}
+
+test "a token is hidden wherever it sits" (seed: u64, mut t: std.Tape) {
+    let s = "${soup(mut t, 8)}ghp_zyxwvutsrqponmlk1234${soup(mut t, 8)}"
+    assert !redact(s).contains("zyxwvutsrqponmlk")
+}
+
+test "a clip keeps to its cap and one line" (seed: u64, mut t: std.Tape) {
+    let cap = t.pick(40)
+    let c = clip(soup(mut t, 20), cap)
+    assert c.len() <= cap + "…".len() && !c.contains("\n")
+}
+
+test "any command can be read for checks" (seed: u64, mut t: std.Tape) {
+    for f in checks_in(soup(mut t, 20), "/r") { assert f.name != "" }
+}
+
+test "a log cut anywhere keeps its good lines" (seed: u64, mut t: std.Tape) {
+    let l = Log { whole: true }
+    for line in CLAUDE.lines() {
+        let b = std.bytes.of_str(line)
+        l.take(b[0..t.pick(b.len())])
+        l.take(b)
+    }
+    l.close()
+    assert l.asks.len() == log_of(CLAUDE, true).asks.len()
+}
+
+test "reads git status" {
+    let r = Repo { root: "/r" }
+    let paths = r.status("# branch.oid 0123456789\0# branch.head main\0# branch.upstream origin/main\0# branch.ab +2 -1\01 .M N... 100644 100644 100644 a b src/a b.rs\01 .D N... 100644 100644 000000 a b gone\02 R. N... 100644 100644 100644 a b R100 new\0old\0? extra/\0")
+    let want: Vec<str> = ["src/a b.rs", "new", "extra/"]
+    assert paths == want
+    assert r.branch == "main" && r.head == "0123456" && r.ahead == "2" && r.behind == "1"
+    assert r.changed == 3 && r.untracked == 1
+}
+
+test "a pull request line shows what blocks it" {
+    let open = r#"{"url":"u","title":"T","state":"OPEN","isDraft":false,"mergeable":"CONFLICTING","reviewDecision":"","statusCheckRollup":[{"name":"ci","conclusion":"FAILURE"},{"context":"x","state":"SUCCESS"},{"name":"slow","conclusion":""}]}"#
+    assert pr_line(open)? == "u OPEN “T” · checks: 1 ok, 1 waiting, 1 failed (ci) · CONFLICTS"
+}
+
+test "a log file is matched by its session ID" {
+    assert is_log_of("rollout-2026-01-01T10-00-00-01a2-77ff.jsonl", "01a2-77ff")
+    assert is_log_of("9fd5c2e6-990b.jsonl", "9fd5c2")
+    assert !is_log_of("9fd5c2e6-990b.jsonl", "9fd")
+    assert is_log_of("rollout-2025-09-25T00-48-46-01997f33.jsonl.zst", "01997f33")
+    assert !is_log_of("9fd5c2e6-990b.json", "9fd5c2e6")
+}
+
+test "reads a log longer than one piece, and leaves a half-written line" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("recap") { dir =>
+            let big = "{\"type\":\"message\",\"message\":{\"role\":\"toolResult\",\"toolCallId\":\"z\",\"content\":[{\"type\":\"text\",\"text\":\"${"x".repeat(3 << 20)}\"}]}}\n"
+            std.sys.write_text("$dir/s.jsonl", "$PI$big${"{\"type\":\"mess"}")?
+            let l = Log {}
+            l.read("$dir/s.jsonl")?
+            assert l.asks.len() == 1 && l.bad_lines == 0 && l.now.checks.len() == 1
+        }?
+    }
+}
+
+const OPENCODE: str = r#"
+create table session_v2(id text primary key, directory text, time_updated int);
+create table session_message(id text primary key, session_id text, type text, seq int, time_created int, data text);
+create table session_part(message_id text, session_id text, ordinal int, type text, call_id text, time_created int, data text);
+insert into session_v2 values('ses_aaaaaaaa1', '/r', 1000), ('ses_aaaaaaaa2', '/old', 2000);
+insert into session_message values
+ ('u', 'ses_aaaaaaaa1', 'user', 1, 1767261600000, '{"text":"fix the build"}'),
+ ('a', 'ses_aaaaaaaa1', 'assistant', 2, 1767261601000, '{"content":[]}'),
+ ('n', 'ses_aaaaaaaa1', 'synthetic', 3, 1767261602000, '{"metadata":{"source":"shell","shellID":"sh_1","state":"completed","exit":1}}'),
+ ('b', 'ses_aaaaaaaa2', 'user', 1, 1767261600000, '{"text":"hello"}'),
+ ('c', 'ses_aaaaaaaa2', 'assistant', 2, 1767261601000, '{"content":[{"type":"tool","id":"o","name":"write","state":{"status":"completed","input":{"filePath":"/old/x"},"content":[]}},{"type":"text","text":"hi"}]}');
+insert into session_part values
+ ('a', 'ses_aaaaaaaa1', 3, 'text', null, 1767261601000, '{"type":"text","text":"It fails."}'),
+ ('a', 'ses_aaaaaaaa1', 0, 'tool', '1', 1767261601000, '{"type":"tool","id":"1","name":"shell","state":{"status":"completed","input":{"command":"npm test","workdir":"web"},"content":[{"type":"text","text":"1 failed"}],"metadata":{"exit":1}}}'),
+ ('a', 'ses_aaaaaaaa1', 1, 'tool', '2', 1767261601000, '{"type":"tool","id":"2","name":"shell","state":{"status":"completed","input":{"command":"make check"},"content":[{"type":"text","text":"Command moved to the background (shell ID: sh_1).\nPID: 1"}],"metadata":{"status":"running"}}}'),
+ ('a', 'ses_aaaaaaaa1', 2, 'tool', '3', 1767261601000, '{"type":"tool","id":"3","name":"question","state":{"status":"completed","input":{"questions":[{"question":"Which one?"}]},"content":[{"type":"text","text":"User has answered your questions: \"Which one?\"=\"The first\". You can now continue"}]}}');
+"#
+
+test "reads OpenCode sessions, in both the shapes its database holds" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("recap") { dir =>
+            let db = "$dir/o.db"
+            if output("sqlite3", ["-init", "/dev/null", db.clone(), OPENCODE.clone()], 8) is .None { std.test.skip("needs sqlite3") }
+            let l = Log {}
+            assert l.read_db(db, "ses_aaaaaaaa1")
+            l.close()
+            let s = l.span()
+            assert l.host == "opencode" && l.asks[0].text == "fix the build" && l.replied == "It fails."
+            assert s.at == "2026-01-01T10:00:00Z" && s.calls == 3 && s.failed == 1
+            assert s.checks[0].name == "npm test" && s.checks[0].end == .Failed && s.checks[0].dir == "/r/web"
+            assert s.checks[1].name == "make check" && s.checks[1].end == .Failed && l.jobs[0].status == "failed"
+            assert l.questions[0].answer == "The first"
+            let old = Log {}
+            assert old.read_db(db, "ses_aaaaaaaa2")
+            old.close()
+            assert old.cwd == "/old" && old.now.files[0] == "/old/x" && old.replied == "hi"
+            assert (held_in(db, "ses_aaaaaaaa") ?? Held { id: "", ns: 0 }).id == "ses_aaaaaaaa2"
+        }?
+    }
+}
+
+test "only a plain session ID reaches a query" {
+    assert is_opencode("ses_d573cc186ffefKmWsH15F37xA7")
+    assert !is_opencode("ses_x' or 1=1--") && !is_opencode("ses_") && !is_opencode("9fd5c2e6-990b")
+}
+
+test "a command that opens by moving names its folder" {
+    assert moved_to("cd /a/b && ls") == "/a/b" && moved_to("cd \"/a\"; ls") == "/a"
+    assert moved_to("cd web && ls") == "" && moved_to("ls") == ""
+}

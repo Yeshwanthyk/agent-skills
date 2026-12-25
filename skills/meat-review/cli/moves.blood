@@ -1,0 +1,132 @@
+/// Finds blocks of code removed in one place and added in another.
+namespace meat_review
+
+/// A block moved without edits other than indentation; lines are 1-based and inclusive.
+pub struct Move { pub from: str, pub a: u64, pub a_end: u64, pub to: str, pub b: u64, pub b_end: u64 }
+
+pub fn show_move(m: Move) -> str { "${m.from}:-${m.a}..${m.a_end} ↔ ${m.to}:+${m.b}..${m.b_end}" }
+
+/// One changed line: the file it is in, its line number, and its trimmed text as a span of the patch.
+@derive(Copy)
+struct Changed { file: u32, run: u32, line: u32, from: u32, to: u32 }
+
+fn row(file: u64, run: u32, line: u64, from: u64, to: u64) -> Changed {
+    Changed { file: file.to_u32(), run, line: line.to_u32(), from: from.to_u32(), to: to.to_u32() }
+}
+
+fn Changed.text(r: Changed, all: str) -> str { all[r.from.to_u64()..r.to.to_u64()] }
+
+/// How often a window of lines was seen, and where it was seen last.
+@derive(Copy)
+struct Seen { count: u32, at: u32 }
+
+/// Shortest block worth reporting, in lines with text on them.
+const LEAST: u64 = 4
+const MOST: u64 = 12
+
+/// The removed and the added lines of every patch, in order.
+fn changed_rows(c: Change) -> (Vec<Changed>, Vec<Changed>) {
+    let olds: Vec<Changed> = []
+    let news: Vec<Changed> = []
+    let b: [u8] = c.text
+    let run: u32 = 0
+    for i in 0..c.files.len() {
+        let f = c.files[i]
+        if f.generated { continue }
+        let at = f.from
+        let x: u64 = 0
+        let y: u64 = 0
+        let inside = false
+        let last = 0u8
+        while at < f.to {
+            let start = at
+            let end = std.bytes.next_line(b, mut at)
+            let mark = if end > start { b[start] } else { 0u8 }
+            if mark == '@' && header(c.text[start..end]) is .Some((p, q, _)) {
+                x = p
+                y = q
+                inside = true
+            } else if inside && (mark == '+' || mark == '-') {
+                if mark != last { run += 1 }
+                let from = start + 1
+                let to = end
+                while from < to && (b[from] == ' ' || b[from] == '\t') { from += 1 }
+                while to > from && (b[to - 1] == ' ' || b[to - 1] == '\t') { to -= 1 }
+                if mark == '+' {
+                    news.push(row(i, run, y, from, to))
+                    y += 1
+                } else {
+                    olds.push(row(i, run, x, from, to))
+                    x += 1
+                }
+            } else if inside && mark == ' ' {
+                x += 1
+                y += 1
+            } else if inside && mark != '\\' { inside = false }
+            last = mark
+        }
+    }
+    (olds, news)
+}
+
+/// Every window of `LEAST` lines with text inside one run, by hash, that `keep` wants.
+fn windows(text: str, rows: [Changed], keep: (u64) -> bool) -> Map<u64, Seen> {
+    let b: [u8] = text
+    let out: Map<u64, Seen> = Map.new()
+    // The last rows with text, oldest first.
+    let last: Vec<u64> = []
+    for i in 0..rows.len() {
+        if rows[i].to == rows[i].from { continue }
+        if last.len() == LEAST { for k in 1..LEAST { last[k - 1] = last[k] } } else { last.push(i) }
+        last[last.len() - 1] = i
+        if last.len() < LEAST || rows[last[0]].run != rows[i].run { continue }
+        let h: u64 = 0
+        for k in last { h = std.hash.wyhash(b[rows[k].from.to_u64()..rows[k].to.to_u64()], h) }
+        if !keep(h) { continue }
+        let n = if out.lookup(h) is .Some(s) { s.count + 1 } else { 1 }
+        out.insert(h, Seen { count: n, at: last[0].to_u32() })
+    }
+    out
+}
+
+fn same(text: str, p: Changed, q: Changed) -> bool { p.text(text) == q.text(text) }
+
+/// Exact moves, longest first. A block that appears more than once on a side is ambiguous and left out.
+pub fn moves(c: Change) -> Vec<Move> {
+    let (olds, news) = changed_rows(c)
+    let left = windows(c.text, olds, { _ => true })
+    let right = windows(c.text, news, { h => left.lookup(h) is .Some(_) })
+    let found: Vec<(u64, u64, u64)> = []
+    let covered: Vec<bool> = Vec.filled(olds.len(), false)
+    for h in left.keys_view() {
+        let .Some(l) = left.lookup(h) else { continue }
+        let .Some(r) = right.lookup(h) else { continue }
+        if l.count != 1 || r.count != 1 || covered[l.at.to_u64()] { continue }
+        let from = l.at.to_u64()
+        let i = from
+        let j = r.at.to_u64()
+        while i > 0 && j > 0 && olds[i - 1].run == olds[from].run && news[j - 1].run == news[r.at.to_u64()].run && same(c.text, olds[i - 1], news[j - 1]) {
+            i -= 1
+            j -= 1
+        }
+        let n = from - i
+        while i + n < olds.len() && j + n < news.len() && olds[i + n].run == olds[from].run && news[j + n].run == news[r.at.to_u64()].run && same(c.text, olds[i + n], news[j + n]) { n += 1 }
+        for k in i..i + n { covered[k] = true }
+        let near = olds[i].file == news[j].file && olds[i].line < news[j].line + 2 && news[j].line < olds[i].line + 2
+        if n >= LEAST && !near { found.push((n, i, j)) }
+    }
+    found.sort_by_key(|p| (1u64 << 62) - p.0)
+    let out: Vec<Move> = []
+    let used_old: Vec<bool> = Vec.filled(olds.len(), false)
+    let used_new: Vec<bool> = Vec.filled(news.len(), false)
+    for (n, i, j) in found {
+        if out.len() == MOST { break }
+        if used_old[i] || used_old[i + n - 1] || used_new[j] || used_new[j + n - 1] { continue }
+        for k in 0..n {
+            used_old[i + k] = true
+            used_new[j + k] = true
+        }
+        out.push(Move { from: c.files[olds[i].file.to_u64()].old.clone(), a: olds[i].line.to_u64(), a_end: olds[i + n - 1].line.to_u64(), to: c.files[news[j].file.to_u64()].path.clone(), b: news[j].line.to_u64(), b_end: news[j + n - 1].line.to_u64() })
+    }
+    out
+}

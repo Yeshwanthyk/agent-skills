@@ -1,0 +1,5 @@
+Package {
+    name: "viz_cli"
+    version: "0.1.0"
+    entry: "viz_cli.main"
+}

@@ -4,24 +4,22 @@
 const R = 'skills/yesh-router/';
 export const STORIES = [
   {
-    id: 'crash', name: 'crash report → diagnose + its principles',
+    id: 'crash', name: 'crash report → diagnose',
     steps: [
       { doc: `${R}SKILL.md`, caption: 'The host sends the router every turn. A new task is matched against the <em>triggers</em> first.' },
       { doc: `${R}SKILL.md#triggers`, caption: 'The trigger line "bug / failing / crash / stuck job / 500" picks <em>diagnose</em>; the reply opens with its Method line.' },
       { doc: 'skills/diagnose/SKILL.md', caption: 'diagnose runs a red-to-green loop. It calls how for the path and its History view for regressions.' },
-      { doc: `${R}references/principles/fix-root-causes.md`, caption: 'diagnose lists its own principles, so they load with or without the router. First, <em>fix-root-causes</em>.' },
-      { doc: `${R}references/principles/prove-it-works.md`, from: 'skills/diagnose/SKILL.md', caption: 'Before calling the fix done, <em>prove-it-works</em>. The reply names each principle that changed a choice.' },
+      { doc: 'skills/diagnose/references/trace-forensics.md', caption: 'Only a supplied trace or profile opens <em>trace-forensics</em>. A plain failing test never loads it.' },
     ],
   },
   {
-    id: 'slow', name: 'slow endpoint → perf-issue playbook',
+    id: 'slow', name: 'slow endpoint → hillclimb playbook',
     steps: [
       { doc: `${R}SKILL.md`, caption: 'The router matches the new task against its triggers.' },
-      { doc: `${R}SKILL.md#triggers`, caption: '"perf / slow / regression" picks the <em>perf-issue</em> playbook; its steps go on the Plan line.' },
-      { doc: `${R}playbooks/perf-issue.md`, caption: 'A playbook is a procedure inside the router. It borrows skills rather than repeating them.' },
+      { doc: `${R}SKILL.md#triggers`, caption: '"perf / slow / regression" picks the <em>hillclimb</em> playbook, for one fix or a long climb.' },
+      { doc: `${R}playbooks/hillclimb.md`, caption: 'A playbook is a procedure inside the router. It borrows skills rather than repeating them.' },
       { doc: 'skills/benchmark-checklist/SKILL.md', caption: 'Step 1 vets every number with <em>benchmark-checklist</em>.' },
-      { doc: 'skills/how/SKILL.md', from: `${R}playbooks/perf-issue.md`, caption: 'Step 2 traces the hot path with <em>how</em>.' },
-      { doc: `${R}references/principles/sequence-verifiable-units.md`, from: `${R}playbooks/perf-issue.md`, caption: 'Step 3 links a principle directly: one verified attempt at a time.' },
+      { doc: `${R}references/principles/state-ownership.md`, from: `${R}playbooks/hillclimb.md`, caption: 'A fix that adds concurrency needs an owner, so that step links <em>state-ownership</em>.' },
     ],
   },
   {

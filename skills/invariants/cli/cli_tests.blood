@@ -1,0 +1,190 @@
+namespace tla_chart
+
+// Each test copies an example into a temporary folder and runs the built program there with `t`, as an agent would.
+// Both pinned checkers must be reachable: the first run fetches them.
+
+const SETUP: str = r#"
+set -u
+trap 'code=$?; echo; ls; echo "exit=$code"' EXIT
+case $PWD in */cli) ;; *) echo "run blood test from cli/"; exit 90;; esac
+skill=${PWD%/cli}; "$skill/scripts/tla-chart" --version >/dev/null || exit 91
+bin=${XDG_CACHE_HOME:-$HOME/.cache}/agent-skills/tla-chart-$(cat "$skill"/cli/*.blood | cksum | cut -d" " -f1)
+export SKILL_DIR=$skill
+t() { "$bin" "$@"; }
+fake() { printf '#!/bin/sh\n%s\n' "$1" > engine; chmod +x engine; export EVERYSTATE=$PWD/engine SPOCK=$PWD/engine; }
+guard() { fake 'touch engine-called; exit 99'; }
+offline() {
+  unset EVERYSTATE SPOCK; mkdir bare cache; ln -s "$(command -v git)" bare/git
+  export XDG_CACHE_HOME=$PWD/cache https_proxy=http://127.0.0.1:9 HTTPS_PROXY=http://127.0.0.1:9
+}
+cp "$skill/assets/tla/$1"/*.* "$2"; cd "$2"
+"#
+
+fn shell(example: str, script: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("tla")?
+    let cmd = std.sys.command("/bin/bash")
+    cmd.args = ["-c", "$SETUP$script", "sh", example.clone(), dir.path().clone()]
+    cmd.stderr = .MergeStdout
+    let r = try std.sys.Process.run_status(cmd)
+    dir.close_quiet()
+    let o = r?
+    "\n${o.stdout}"
+}
+
+/// What the run got wrong, or "". Wanted text that starts a line begins with "\n".
+fn wrong(example: str, script: str, code: i32, want: [str]) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let out = try { shell(example, script)? } catch { std.sys.IoError { .. } => { return "could not run" } }
+    if !out.contains("\nexit=$code\n") { return "want exit $code: $out" }
+    for w in want {
+        if !out.contains(w) { return "missing $w in $out" }
+    }
+    if out.contains("\nengine-called\n") { return "ran a checker first: $out" }
+    ""
+}
+
+test "the gift card has one bug, the fix clears it, and one arrow is dead" { provide { std.sys.Host } {
+    assert wrong("giftcard", "t run GiftCard.tla --viz chart.viz --fix GiftCardFixed.cfg --require-rule NoDoubleCredit && cat chart.checked.viz", 0, [
+        "\n  NoDoubleCredit: broken, 4 steps", "\n    4. t2 Answer: checking -> credited",
+        "\n  redeem: works", "\n  twotabs: fixed", "\n  dropped: unreached", "checking -> offline: the model never takes",
+        "\n!twice:", "\n+both:", "\n?offline:", "\n!cx_NoDoubleCredit: form > checking > credited => twice",
+        "\ndropped: form > checking =| offline",
+    ]) == ""
+} }
+
+test "two runs print the same counterexample and chart" { provide { std.sys.Host } {
+    assert wrong("giftcard", r#"for i in 1 2; do t run GiftCard.tla --viz chart.viz --fix GiftCardFixed.cfg | sed 's/[0-9.]* *s$//' >$i; cp chart.checked.viz $i.viz; done; cmp 1 2 && cmp 1.viz 2.viz"#, 0, []) == ""
+} }
+
+test "a stuck end state is a deadlock" { provide { std.sys.Host } {
+    assert wrong("giftcard", r#"sed -i.bak 's| \\/ Done||' GiftCard.tla; t run GiftCard.tla"#, 1, ["\n  deadlock: broken"]) == ""
+} }
+
+test "every invariant and property gets its own verdict" { provide { std.sys.Host } {
+    assert wrong("giftcard", r#"sed -i.bak '/^====/,$d' GiftCard.tla; cat >>GiftCard.tla <<'X'
+Retry(t) == /\ ui[t] = "rejected" /\ ui' = [ui EXCEPT ![t] = "form"] /\ UNCHANGED <<card, credits, seen>>
+Next2 == (\E t \in Tabs : Press(t) \/ Answer(t) \/ Retry(t)) \/ Done
+Spec == Init /\ [][Next2]_vars /\ \A t \in Tabs : WF_vars(Answer(t))
+SeenOK == \A t \in Tabs : seen[t] \in {"none", "unused"}
+Answered == \A t \in Tabs : (ui[t] = "checking") ~> (ui[t] # "checking")
+AllCredited == <>(\A t \in Tabs : ui[t] = "credited")
+====
+X
+cat >Test.cfg <<'X'
+CONSTANTS Tabs = {t1, t2}
+Fix = FALSE
+SPECIFICATION Spec
+INVARIANTS NoDoubleCredit SeenOK
+PROPERTIES Answered AllCredited
+X
+sed -i.bak '/checking -> rejected/d; /reuse:/d' chart.viz
+t run GiftCard.tla --config Test.cfg --viz chart.viz --require-rule SeenOK --require-rule Answered"#, 1, [
+        "\n  NoDoubleCredit: broken", "\n  SeenOK: broken", "\n  deadlock: holds", "\n  Answered: holds",
+        "\n  AllCredited: broken", "repeat forever", "checking -> rejected by Answer(t1), Answer(t2): no arrow",
+        "rejected -> form by Retry(t1), Retry(t2): no arrow",
+    ]) == ""
+} }
+
+test "a story reached another way says which way" { provide { std.sys.Host } {
+    assert wrong("giftcard", "sed -i.bak 's/reuse: form > checking => rejected/reuse: form => rejected/' chart.viz; t run GiftCard.tla --viz chart.viz --fix GiftCardFixed.cfg", 0, [
+        "\n  reuse: reached only via form > checking > rejected", "form -> rejected: the model never takes",
+    ]) == ""
+} }
+
+test "over the graph limit, stories fall back to witness runs and say so" { provide { std.sys.Host } {
+    assert wrong("giftcard", "t run GiftCard.tla --viz chart.viz --fix GiftCardFixed.cfg --graph-limit 3 >out; cat out; ! grep -q 'never takes this arrow' out", 0, [
+        "state graph skipped", "\n  twotabs: fixed",
+    ]) == ""
+} }
+
+test "types take names from the spec and values from reachable states" { provide { std.sys.Host } {
+    assert wrong("giftcard", "t types GiftCard.tla >out; cat out; ! grep -E 'action: \"(Next|Init)\"' out", 0, [
+        "\n  card: \"unused\" | \"used\";", "\n  credits: number;",
+        "\n  ui: Partial<Record<\"t1\" | \"t2\", \"checking\" | \"credited\" | \"form\" | \"rejected\">>;",
+        "\n  | { action: \"Press\"; params?: [\"t1\" | \"t2\"]", "\n  | { action: \"Done\"; params?: []",
+    ]) == ""
+} }
+
+test "a recorded double credit breaks the fixed model and the old model's rule" { provide { std.sys.Host } {
+    assert wrong("giftcard", r#"cat >double.jsonl <<'X'
+{"state":{"card":"unused","credits":0}}
+{"action":"Press","params":["t1"]}
+{"action":"Press","params":["t2"]}
+{"action":"Answer","params":["t1"],"state":{"credits":1}}
+{"action":"Answer","params":["t2"],"state":{"credits":2}}
+X
+t conform double.jsonl GiftCard.tla --config GiftCardFixed.cfg; echo "fixed=$?"
+t conform double.jsonl GiftCard.tla --config GiftCard.cfg; echo "current=$?""#, 0, ["\nfixed=20", "\ncurrent=12"]) == ""
+} }
+
+test "a missing toolchain or network asks before setting up" { provide { std.sys.Host } {
+    let ask: [str] = ["\nSETUP NEEDED: ", "\n  fix: ", "ask whether to set it up"]
+    assert wrong("giftcard", "offline; PATH=$$PWD/bare t run GiftCard.tla", 3, ask) == ""
+    assert wrong("giftcard", "offline; t run GiftCard.tla", 3, ask) == ""
+    assert wrong("giftcard", "offline; PATH=$$PWD/bare t engine --spock", 3, ask) == ""
+} }
+
+test "a Spock counterexample replays in EveryState" { provide { std.sys.Host } {
+    assert wrong("giftcard", "t bridge GiftCard.spock GiftCard.tla --model buggy --fix GiftCardFixed.cfg -o b.jsonl && cat b.jsonl", 0, [
+        "reproduces violation (exit 12", "rejects counterexample (exit 20", "\"action\":\"Press\"", "\"action\":\"Answer\"", "\"params\":[\"t1\"]",
+    ]) == ""
+} }
+
+const PIPELINE: str = "t pipeline GiftCard.tla --spock GiftCard.spock --spock-model buggy --spock-fix fixed --require-rule NoDoubleCredit --viz chart.viz --fix GiftCardFixed.cfg --fields credits --trace double-credit.jsonl --good-trace single-credit.jsonl --require-actions press,answer --require-fields credits"
+
+test "the pipeline runs both checkers and the recorded traces" { provide { std.sys.Host } {
+    assert wrong("giftcard", PIPELINE, 0, [
+        "== 1. Spock check", "current (buggy): invariant", "fixed (fixed): ok", "== 3. Spock -> EveryState bridge",
+        "reproduces violation (exit 12", "rejects counterexample (exit 20", "== 4. EveryState check", "\n  twotabs: fixed",
+        "== 5. Recorded trace conformance", "spock [fixed] single-credit.jsonl: matches (exit 0)",
+        "everystate [GiftCardFixed.cfg] single-credit.jsonl: conforms (exit 0)", "\npipeline: PASS ",
+    ]) == ""
+} }
+
+test "a Spock model that breaks its rule cannot pass as the fix" { provide { std.sys.Host } {
+    assert wrong("giftcard", "t pipeline GiftCard.tla --spock GiftCard.spock --spock-model fixed --spock-fix buggy --fix GiftCardFixed.cfg --require-rule NoDoubleCredit", 1, [
+        "fixed (buggy): invariant", "pipeline: FAIL",
+    ]) == ""
+} }
+
+test "a proof counts, but not for a deadlock check it cannot make" { provide { std.sys.Host } {
+    assert wrong("giftcard", "mkdir none; PATH=$$PWD/none $PIPELINE --spock-prove any_tabs", 0, ["== 2. Spock prove", "any_tabs: proved", "native solver"]) == ""
+    assert wrong("giftcard", "sed -i.bak 's/deadlock = false;/deadlock = true;/' GiftCard.spock; $PIPELINE --spock-prove any_tabs", 2, ["unchecked: deadlock", "pipeline: FAIL"]) == ""
+} }
+
+test "an installed z3 does the proof" { provide { std.sys.Host } {
+    assert wrong("giftcard", "mkdir own; printf '#!/bin/sh\\nexit 1\\n' >own/z3; chmod +x own/z3; PATH=$$PWD/own $PIPELINE --spock-prove any_tabs", 2, ["z3 exited", "pipeline: FAIL"]) == ""
+} }
+
+test "a rule missing from a config stops the run before any checker starts" { provide { std.sys.Host } {
+    assert wrong("giftcard", "guard; sed -i.bak '/INVARIANT/d' GiftCard.cfg; t run GiftCard.tla", 2, ["no named INVARIANT"]) == ""
+    assert wrong("giftcard", "guard; t run GiftCard.tla --require-rule EventuallyDone --require-rule NoDoubleCredit", 2, ["EventuallyDone"]) == ""
+    assert wrong("giftcard", "guard; (cat GiftCard.cfg; echo; echo CHECK_DEADLOCK FALSE) >F.cfg; t run GiftCard.tla --fix F.cfg", 2, ["deadlock"]) == ""
+    assert wrong("giftcard", "guard; cp GiftCard.cfg F.cfg; (echo; echo PROPERTY EventuallyDone) >>GiftCard.cfg; t run GiftCard.tla --require-rule NoDoubleCredit --fix F.cfg", 2, ["EventuallyDone"]) == ""
+    assert wrong("giftcard", "guard; t pipeline GiftCard.tla --spock GiftCard.spock --require-rule EventuallyDone", 2, ["EventuallyDone"]) == ""
+} }
+
+test "an older checker is refused" { provide { std.sys.Host } {
+    assert wrong("giftcard", "fake 'echo everystate 0.3.1'; t engine", 3, ["SETUP NEEDED"]) == ""
+    assert wrong("giftcard", "fake 'echo spock 0.1.0'; t engine --spock", 3, ["SETUP NEEDED"]) == ""
+} }
+
+const CHECKOUT: str = "t run Checkout.tla --require-rule OneCharge --require-rule TruthfulView --require-rule ReloadCompletes"
+
+test "the checkout model holds, and its witnesses show the hard stories are reachable" { provide { std.sys.Host } {
+    for config in ["Checkout", "Expanded"] {
+        let run = "[ $config = Checkout ] || cp $config.cfg Checkout.cfg; echo 'INVARIANTS NoOverlap NoLostRetryReload NoSecondOrder' >>Checkout.cfg; $CHECKOUT"
+        assert wrong("checkout", run, 1, [
+            "\n  OneCharge: holds", "\n  TruthfulView: holds", "\n  ReloadCompletes: holds", "\n  deadlock: holds",
+            "\n  NoOverlap: broken, ", "\n  NoLostRetryReload: broken, ", "\n  NoSecondOrder: broken, ",
+        ]) == ""
+    }
+} }
+
+test "each checkout rule catches the bug it is there for" { provide { std.sys.Host } {
+    let one = r#"sed -i.bak 's/!\[order\[t\]\] = 1/![order[t]] = @ + 1/' Checkout.tla; "#
+    assert wrong("checkout", "$one$CHECKOUT", 1, ["\n  OneCharge: broken, ", "\n  TruthfulView: holds", "\n  ReloadCompletes: holds", "\n  deadlock: holds"]) == ""
+    let view = r#"sed -i.bak 's/IF charges\[order\[t\]\] > 0/IF charges[order[t]] = 0/' Checkout.tla; "#
+    assert wrong("checkout", "$view$CHECKOUT", 1, ["\n  OneCharge: holds", "\n  TruthfulView: broken, ", "\n  ReloadCompletes: holds", "\n  deadlock: holds"]) == ""
+    let reload = r#"sed -i.bak 's|^Recover(t) == /\\ ui|Recover(t) == /\\ FALSE /\\ ui|' Checkout.tla; "#
+    assert wrong("checkout", "$reload$CHECKOUT", 1, ["\n  OneCharge: holds", "\n  TruthfulView: holds", "\n  ReloadCompletes: broken, ", "final state repeats forever", "\n  deadlock: holds"]) == ""
+} }

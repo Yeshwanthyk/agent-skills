@@ -1,0 +1,137 @@
+/// The part of TOML case files use: `[[table]]` lists whose keys hold strings, numbers, booleans,
+/// arrays and inline tables. Reads it as JSON text so the rest of the tool handles one format.
+namespace skills_tool
+
+struct Toml {
+    file: str
+    text: str
+    at: u64 = 0
+}
+
+fn Toml.refuse(t: Toml, why: str) fails { Stop } {
+    let line: u64 = 1
+    for i in 0..t.at { if i < t.text.len() && t.text.byte(i) == '\n' { line += 1 } }
+    fail Stop { msg: "${t.file}:$line: $why" }
+}
+
+fn Toml.peek(t: Toml) -> u8 { if t.at < t.text.len() { t.text.byte(t.at) } else { 0 } }
+
+/// Skips spaces, and with `lines` also newlines and comments.
+fn Toml.blank(mut t: Toml, lines: bool) {
+    loop {
+        let c = t.peek()
+        if c == ' ' || c == '\t' || c == '\r' || (lines && c == '\n') { t.at += 1 } else if c == '#' {
+            while t.at < t.text.len() && t.peek() != '\n' { t.at += 1 }
+            if !lines { break }
+        } else { break }
+    }
+}
+
+fn Toml.need(mut t: Toml, c: str) fails { Stop } {
+    if !std.text.matches_at(t.text, t.at, c) { t.refuse("expected $c")? }
+    t.at += c.len()
+}
+
+fn Toml.key(mut t: Toml) -> str fails { Stop } {
+    if t.peek() == '"' { return t.quoted()? }
+    let from = t.at
+    while is_key(t.peek()) { t.at += 1 }
+    if t.at == from { t.refuse("expected a key")? }
+    t.text[from..t.at].clone()
+}
+
+fn is_key(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' || b == '-' }
+
+/// A `"basic"` or `'literal'` string.
+fn Toml.quoted(mut t: Toml) -> str fails { Stop } {
+    let mark = t.peek()
+    t.at += 1
+    if t.peek() == mark && t.at + 1 < t.text.len() && t.text.byte(t.at + 1) == mark { t.refuse("multi-line strings are not supported")? }
+    let out: Vec<u8> = []
+    loop {
+        let c = t.peek()
+        if t.at >= t.text.len() || c == '\n' { t.refuse("string is not closed")? }
+        t.at += 1
+        if c == mark { break }
+        if c != '\\' || mark == '\'' {
+            out.push(c)
+            continue
+        }
+        let e = t.peek()
+        t.at += 1
+        if e == 'n' { out.push('\n') } else if e == 't' { out.push('\t') } else if e == 'r' { out.push('\r') } else if e == '"' || e == '\\' { out.push(e) } else { t.refuse("unsupported escape in a string; use '…' for patterns")? }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// One value, as JSON text.
+fn Toml.value(mut t: Toml) -> str fails { Stop } {
+    let c = t.peek()
+    if c == '"' || c == '\'' { return std.json.encode(t.quoted()?) }
+    if c == '[' {
+        t.at += 1
+        let items: Vec<str> = []
+        loop {
+            t.blank(true)
+            if t.peek() == ']' { break }
+            items.push(t.value()?)
+            t.blank(true)
+            if t.peek() == ',' { t.at += 1 } else if t.peek() != ']' { t.refuse("expected , or ]")? }
+        }
+        t.at += 1
+        return "[${joined(items, ",")}]"
+    }
+    if c == '{' {
+        t.at += 1
+        let fields: Vec<str> = []
+        t.blank(false)
+        while t.peek() != '}' {
+            fields.push(t.pair()?)
+            t.blank(false)
+            if t.peek() == ',' {
+                t.at += 1
+                t.blank(false)
+            } else if t.peek() != '}' { t.refuse("expected , or }")? }
+        }
+        t.at += 1
+        return "{${joined(fields, ",")}}"
+    }
+    let from = t.at
+    while is_key(t.peek()) || t.peek() == '.' || t.peek() == '+' { t.at += 1 }
+    let word = t.text[from..t.at].clone()
+    if word != "true" && word != "false" && number(word) is .None { t.refuse("unsupported value $word")? }
+    word
+}
+
+fn Toml.pair(mut t: Toml) -> str fails { Stop } {
+    let key = t.key()?
+    t.blank(false)
+    t.need("=")?
+    t.blank(false)
+    "${std.json.encode(key)}:${t.value()?}"
+}
+
+/// The `[[table]]` entries of a file, in order.
+pub fn toml_tables(file: str, text: str, table: str) -> Vec<std.json.Value> fails { Stop } {
+    let t = Toml { file: file.clone(), text: text.clone() }
+    let out: Vec<std.json.Value> = []
+    let fields: Vec<str> = []
+    let open = false
+    loop {
+        t.blank(true)
+        let done = t.at >= t.text.len()
+        if (done || t.peek() == '[') && open { out.push(parsed("{${joined(fields, ",")}}", file)?) }
+        if done { break }
+        if t.peek() == '[' {
+            t.need("[[$table]]")?
+            fields.clear()
+            open = true
+        } else {
+            if !open { t.refuse("expected [[$table]]")? }
+            fields.push(t.pair()?)
+        }
+        t.blank(false)
+        if t.at < t.text.len() { t.need("\n")? }
+    }
+    out
+}

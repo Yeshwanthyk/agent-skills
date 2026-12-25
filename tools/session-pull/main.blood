@@ -1,0 +1,366 @@
+/// Turns Claude Code and Codex transcripts into short, redacted digests for review.
+/// Paths arrive on stdin, one per line; digests and `index.tsv` go to the directory in argv[0].
+namespace session_pull
+
+/// One session's digest and the counts that go in `index.tsv`.
+pub struct Digest {
+    pub source: str = "",
+    pub cwd: str = "",
+    pub started: str = "",
+    pub model: str = "",
+    pub origin: str = "user",
+    pub body: str = "",
+    pub users: u64 = 0,
+    pub tools: u64 = 0,
+    pub errors: u64 = 0,
+    pub interrupts: u64 = 0,
+    pub skills: Vec<str> = [],
+}
+
+const USER_CAP: u64 = 2500
+const AGENT_CAP: u64 = 700
+const TOOL_CAP: u64 = 140
+const ERROR_CAP: u64 = 240
+
+/// The first `cap` bytes of `s` on one line, cut at a character boundary.
+pub fn clip(s: str, cap: u64) -> str {
+    let flat = s.replace("\r", "").replace("\n", " / ")
+    if flat.len() <= cap { return flat }
+    let end = flat.floor_char_boundary(cap)
+    let head = flat[0..end].clone()
+    "$head [+${flat.len() - end}]"
+}
+
+fn is_word(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-' || b == '.' || b == '+' || b == '@' || b == '%'
+}
+
+/// Whether `w` has the shape of an Indian tax ID: five capitals, four digits, one capital.
+fn is_pan(w: str) -> bool {
+    if w.len() != 10 { return false }
+    for i in 0..10 {
+        let b = w.byte(i)
+        let want_digit = i >= 5 && i < 9
+        if want_digit && !(b >= '0' && b <= '9') { return false }
+        if !want_digit && !(b >= 'A' && b <= 'Z') { return false }
+    }
+    true
+}
+
+/// Whether `name` is a URL parameter that carries a one-time or signing value.
+fn is_link_secret(name: str) -> bool {
+    for p in ["code", "pair", "sig", "signature", "auth", "key", "ticket", "state", "session"] {
+        if name == p { return true }
+    }
+    false
+}
+
+/// Whether one unbroken run of word characters looks like a credential or an email address.
+pub fn is_secret(w: str) -> bool {
+    for p in ["sk-", "sk_", "pk_live", "rk_live", "ghp_", "gho_", "ghs_", "ghu_", "github_pat_", "glpat-", "xoxb-", "xoxp-", "xapp-", "AKIA", "ASIA", "AIza", "eyJ", "npm_", "hf_", "ya29.", "whsec_", "lin_api_", "dop_v1_"] {
+        if w.starts_with(p) && w.len() >= 16 { return true }
+    }
+    let at = w.find("@") ?? 0
+    if at > 0 && w[at..w.len()].contains(".") && !w.contains("@v") { return true }
+    if is_pan(w) { return true }
+    if w.len() < 32 { return false }
+    let upper = false
+    let lower = false
+    let digit = false
+    for i in 0..w.len() {
+        let b = w.byte(i)
+        if b >= 'A' && b <= 'Z' { upper = true }
+        if b >= 'a' && b <= 'z' { lower = true }
+        if b >= '0' && b <= '9' { digit = true }
+    }
+    upper && lower && digit
+}
+
+/// Whether `name` is a variable whose assigned value should be hidden.
+pub fn names_secret(name: str) -> bool {
+    for p in ["KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "_key", "_token", "token", "secret", "password", "Bearer", "Authorization", "apiKey", "Cookie", "cookie"] {
+        if name.ends_with(p) { return true }
+    }
+    false
+}
+
+/// `s` with credentials, emails and values assigned to secret-looking names replaced.
+pub fn redact(s: str) -> str {
+    if s.contains("PRIVATE KEY-----") { return "[REDACTED private key]" }
+    let out = std.text.with_capacity(s.len())
+    let n = s.len()
+    let i: u64 = 0
+    let armed = false
+    while i < n {
+        if is_word(s.byte(i)) {
+            let start = i
+            while i < n && is_word(s.byte(i)) { i += 1 }
+            let w = s[start..i].clone()
+            if w == "Bearer" || w == "Basic" {
+                out.push(w)
+                armed = true
+            } else if is_secret(w) || (armed && w.len() >= 8) {
+                out.push("[REDACTED]")
+                armed = false
+            } else {
+                out.push(w)
+                let in_url = start > 0 && (s.byte(start - 1) == '#' || s.byte(start - 1) == '?' || s.byte(start - 1) == '&')
+                armed = (names_secret(w) || (in_url && is_link_secret(w))) && i < n && (s.byte(i) == '=' || s.byte(i) == ':' || s.byte(i) == '"')
+            }
+        } else {
+            let start = i
+            while i < n && !is_word(s.byte(i)) { i += 1 }
+            let gap = s[start..i].clone()
+            if gap.len() > 4 || gap.contains("$") || gap.contains("/") { armed = false }
+            out.push(gap)
+        }
+    }
+    out
+}
+
+fn Digest.say(mut d: Digest, tag: str, text: str, cap: u64) {
+    let t = text.trim()
+    if t.is_empty() { return }
+    // Redact before clipping, so a cut cannot leave half a credential unrecognised.
+    let safe = clip(redact(t), cap)
+    d.body.push("$tag> $safe\n")
+}
+
+/// Records each skill, playbook or principle file that `text` names.
+pub fn Digest.note_skills(mut d: Digest, text: str) {
+    let parts = text.split("skills/")
+    for i in 1..parts.len() {
+        let p = parts[i].clone()
+        let end: u64 = 0
+        while end < p.len() && (is_word(p.byte(end)) || p.byte(end) == '/') { end += 1 }
+        let name = p[0..end].clone()
+        if name.ends_with(".md") && !d.skills.contains(name) { d.skills.push(name) }
+    }
+}
+
+/// Records a skill invoked by name; `how` says whether the user typed it or the model called it.
+fn Digest.loaded(mut d: Digest, how: str, text: str) {
+    // Step over the slash or quote before the name.
+    let start: u64 = 0
+    while start < text.len() && !is_word(text.byte(start)) { start += 1 }
+    let end = start
+    while end < text.len() && (is_word(text.byte(end)) || text.byte(end) == ':') { end += 1 }
+    let name = "$how${text[start..end]}"
+    if end > start && !d.skills.contains(name) { d.skills.push(name) }
+}
+
+fn Digest.tool(mut d: Digest, name: str, input: str) {
+    d.tools += 1
+    if name == "Skill" {
+        let parts = input.split("\"skill\":")
+        if parts.len() > 1 { d.loaded("called:", parts[1].clone()) }
+    }
+    d.note_skills(input)
+    d.say("T", "$name $input", TOOL_CAP)
+}
+
+/// Classifies a message in the user slot: typed by the user, sent by an agent, or host text.
+pub fn Digest.user(mut d: Digest, text: str) {
+    let t = text.trim()
+    if t.is_empty() { return }
+    if t.starts_with("[Request interrupted") {
+        d.interrupts += 1
+        d.say("!", t, TOOL_CAP)
+        return
+    }
+    for p in ["<task-notification>", "Delegated task", "Background command", "# AGENTS.md", "<environment_context>", "<local-command", "<system-reminder>\n<tools-used", "Another Claude session", "This session is being continued", "Base directory for this skill", "[Image: ", "Your claude.ai usage limit"] {
+        if t.starts_with(p) { return }
+    }
+    if t.starts_with("[T3 Code: the agent") {
+        if d.users == 0 { d.origin = "agent" }
+        d.say("S", t, AGENT_CAP)
+        return
+    }
+    d.users += 1
+    // Claude Code wraps a typed `/name` in this tag.
+    let parts = t.split("<command-name>")
+    if parts.len() > 1 { d.loaded("typed:", parts[1].clone()) }
+    d.say("U", t, USER_CAP)
+}
+
+/// Text of a content value that is a string or a list of blocks.
+fn text_of(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    if c.kind()? == .Str { return c.as_str()? }
+    let out = ""
+    if c.kind()? == .Array {
+        let it = c
+        while it.next_elem()? is .Some(b) {
+            if b.kind()? == .Object {
+                if b.opt_str("text")? is .Some(t) { out.push(t); out.push("\n") }
+            }
+        }
+    }
+    out
+}
+
+fn raw_text(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    if c.kind()? == .Str { c.as_str()? } else { std.text.from_utf8_lossy(c.raw()?) }
+}
+
+fn Digest.claude(mut d: Digest, row: std.json.Cursor, kind: str) fails { std.json.Bad } {
+    if kind != "user" && kind != "assistant" { return }
+    if d.cwd.is_empty() { d.cwd = row.str_or("cwd", "")? }
+    if d.started.is_empty() { d.started = row.str_or("timestamp", "")? }
+    let msg = row.field("message")?
+    let content = msg.field("content")?
+    if kind == "user" {
+        if row.bool_or("isMeta", false)? || row.bool_or("isCompactSummary", false)? { return }
+        if content.kind()? == .Array {
+            let it = content
+            while it.next_elem()? is .Some(b) {
+                if b.str_or("type", "")? == "tool_result" && b.bool_or("is_error", false)? {
+                    d.errors += 1
+                    if b.opt_field("content")? is .Some(c) {
+                        let t = text_of(c)?
+                        d.say("X", t, ERROR_CAP)
+                    }
+                }
+            }
+        }
+        let t = text_of(content)?
+        d.user(t)
+        return
+    }
+    if d.model.is_empty() { d.model = msg.str_or("model", "")? }
+    if content.kind()? != .Array { return }
+    let it = content
+    while it.next_elem()? is .Some(b) {
+        match b.str_or("type", "")? {
+            "text" => {
+                let t = b.str_or("text", "")?
+                d.say("A", t, AGENT_CAP)
+            }
+            "tool_use" => {
+                let name = b.str_or("name", "")?
+                let input = raw_text(b.field("input")?)?
+                d.tool(name, input)
+            }
+            _ => {}
+        }
+    }
+}
+
+fn Digest.codex(mut d: Digest, row: std.json.Cursor, kind: str) fails { std.json.Bad } {
+    let .Some(p) = row.opt_field("payload")? else { return }
+    let sub = p.str_or("type", "")?
+    if kind == "session_meta" {
+        d.cwd = p.str_or("cwd", "")?
+        d.started = row.str_or("timestamp", "")?
+        if p.opt_field("thread_source")? is .Some(s) {
+            if s.kind()? == .Str && s.as_str()? == "subagent" { d.origin = "agent" }
+        }
+        return
+    }
+    if kind == "turn_context" && d.model.is_empty() { d.model = p.str_or("model", "")? }
+    if kind == "event_msg" && sub == "turn_aborted" {
+        d.interrupts += 1
+        d.say("!", "turn aborted", TOOL_CAP)
+    }
+    if kind != "response_item" { return }
+    match sub {
+        "message" => {
+            let role = p.str_or("role", "")?
+            let t = text_of(p.field("content")?)?
+            if role == "user" { d.user(t) }
+            if role == "assistant" { d.say("A", t, AGENT_CAP) }
+        }
+        "custom_tool_call" => {
+            let name = p.str_or("name", "")?
+            let input = raw_text(p.field("input")?)?
+            d.tool(name, input)
+        }
+        "function_call" => {
+            let name = p.str_or("name", "")?
+            let input = raw_text(p.field("arguments")?)?
+            d.tool(name, input)
+        }
+        "custom_tool_call_output" => {
+            if p.opt_field("output")? is .Some(o) {
+                let t = text_of(o)?
+                if t.starts_with("Script failed") {
+                    d.errors += 1
+                    d.say("X", t, ERROR_CAP)
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Digests one transcript. Lines that are not valid JSON are skipped and counted in the result.
+pub fn digest(data: [u8], source: str) -> (Digest, u64) {
+    let d = Digest { source: source.clone() }
+    let bad: u64 = 0
+    let n = data.len()
+    let at: u64 = 0
+    while at < n {
+        let end = std.bytes.find_byte(data, at, n, '\n')
+        if end > at {
+            try {
+                let row = std.json.Cursor.new(data[at..end])
+                let kind = row.str_or("type", "")?
+                if source == "codex" { d.codex(row, kind)? } else { d.claude(row, kind)? }
+            } catch {
+                std.json.Bad { .. } => { bad += 1 }
+            }
+        }
+        at = end + 1
+    }
+    (move d, bad)
+}
+
+fn stem(path: str) -> str {
+    let parts = path.split("/")
+    parts[parts.len() - 1].replace(".jsonl", "")
+}
+
+/// One transcript to read and where its digest goes.
+struct Job { path: str, dir: str }
+
+/// Writes one session's digest and returns its `index.tsv` row, or the error that stopped it.
+fn pull(job: Job) -> str needs { std.sys.Fs, std.sys.Stdio } {
+    let path = job.path
+    let source = if path.contains("/.codex/") { "codex" } else { "claude" }
+    let id = stem(path)
+    try {
+        let data = std.sys.Fs.read(path)?
+        let (d, bad) = digest(data, source)
+        let skills = std.text.join(d.skills, ",")
+        let head = "# $id\nsource: ${d.source}  origin: ${d.origin}  started: ${d.started}  model: ${d.model}\ncwd: ${d.cwd}\nfiles read: $skills\n\n"
+        std.sys.write_text("${job.dir}/$id.txt", "$head${d.body}")?
+        "$id\t${d.source}\t${d.origin}\t${d.started}\t${d.cwd}\t${d.model}\t${d.users}\t${d.tools}\t${d.errors}\t${d.interrupts}\t$bad\t${d.body.len()}\t$skills\n"
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("could not read or write $path")
+            ""
+        }
+    }
+}
+
+/// Reads paths from stdin and writes one digest per session plus `index.tsv`, using every core.
+pub fn main() fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.is_empty() {
+            std.sys.Stdio.eprintln("usage: find ... -name '*.jsonl' | session_pull OUT_DIR")
+            return
+        }
+        let dir = args[0].clone()
+        std.sys.Fs.make_dir_all(dir)?
+        let jobs: Vec<Job> = []
+        let paths = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
+        for path in paths.lines() {
+            if !path.is_empty() { jobs.push(Job { path: path.clone(), dir: dir.clone() }) }
+        }
+        // One file per chunk: sizes range from kilobytes to hundreds of megabytes.
+        let rows = std.tasks.par_map_dynamic(jobs, 1, pull)
+        let index = "id\tsource\torigin\tstarted\tcwd\tmodel\tusers\ttools\terrors\tinterrupts\tbad_lines\tbytes\tskills\n"
+        for row in rows { index.push(row) }
+        std.sys.write_text("$dir/index.tsv", index)?
+    }
+}

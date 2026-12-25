@@ -1,0 +1,126 @@
+/// What the reviewing agent reads: the triage digest, the prompt and the taste rules.
+namespace meat_review
+
+/// A digest small enough to choose a depth from, without the patches.
+pub fn triage(c: Change) -> str {
+    let out = "## Triage: ${label(c)} (${c.files.len()} files)\n"
+    let total: u64 = 0
+    let names: Vec<str> = []
+    let counts: Vec<u64> = []
+    for f in c.files {
+        total += f.added + f.removed
+        let tags = seams(f.path)
+        for t in tags {
+            if !names.contains(t) {
+                names.push(t.clone())
+                counts.push(0)
+            }
+            for i in 0..names.len() { if names[i] == t { counts[i] += 1 } }
+        }
+        out.push("- ${f.status} ${f.path} +${f.added} -${f.removed}${if f.generated { " generated?" } else { "" }}")
+        if !tags.is_empty() { out.push(" [${std.text.join(tags, ", ")}]") }
+        out.push("\n")
+        let ctx = touches(c.text, f)
+        if !ctx.is_empty() && !f.generated {
+            let n = std.num.min(ctx.len(), 6)
+            out.push("    touches: ${std.text.join(ctx.slice(0, n), "; ")}${if ctx.len() > 6 { " (+${ctx.len() - 6})" } else { "" }}\n")
+        }
+    }
+    let found = moves(c).len()
+    out.push("\ntotal: $total changed lines${if found > 0 { ", $found exact moves" } else { "" }}${if c.cases.len() > 0 { ", ${c.cases.len()} changed tests" } else { "" }}\n")
+    let hit = ["${names[i]} (${counts[i]})" for i in 0..names.len()]
+    out.push("seams: ${if hit.is_empty() { "none matched by path (read the touches)" } else { std.text.join(hit, "; ") }}")
+    out
+}
+
+/// Everything needed to write a reading. Patches past `budget` bytes are named, not printed.
+pub fn prompt(c: Change, budget: u64) -> str needs { std.sys.Env, std.sys.Fs } fails { Stop } {
+    let out = std.bytes.Bytes.with_capacity(ROOM)
+    out.push_str(read(skill("references/rubric.md"))?.trim())
+    out.push_str("\n\n${taste_text()?}\n\n## Review: ${label(c)} (${c.files.len()} files)\n\n")
+    let found = moves(c)
+    if !found.is_empty() {
+        out.push_str("Detected exact moves (treat both sides alike; see principle 7):\n")
+        for m in found { out.push_str("- ${show_move(m)}\n") }
+        out.push_byte('\n')
+    }
+    if !c.cases.is_empty() {
+        out.push_str("Changed tests (give each a verdict by id):\n")
+        for t in c.cases { out.push_str("- ${t.id} ${t.path}:${t.line} ${t.name}\n") }
+        out.push_byte('\n')
+    }
+    let left = budget
+    for f in c.files {
+        out.push_str("### ${f.path} (${f.status}, +${f.added} -${f.removed}${if f.generated { ", looks generated" } else { "" }})\n")
+        if f.binary {
+            out.push_str("(binary or too large; classify by path)\n")
+            continue
+        }
+        let size = f.to - f.from
+        if f.generated || size > left {
+            let why = if f.generated { "generated, patch left out" } else { "patch omitted for size" }
+            let how = if f.status == "?" { "the whole file is new" } else { "read it with `git diff ${std.text.join(range(c), " ")} -- ${f.path}`" }
+            out.push_str("($why: $how)\n")
+            continue
+        }
+        left -= size
+        out.push_str("```\n")
+        number(c.text, f, mut out)
+        out.push_str("```\n")
+    }
+    out.into_str_lossy()
+}
+
+const REPO_TASTE: str = ".meat-review/taste.md"
+
+fn user_taste() -> str needs { std.sys.Env } {
+    let set = std.sys.Env.var("MEAT_REVIEW_TASTE") ?? ""
+    if !set.is_empty() { return set }
+    let home = std.sys.Env.var("HOME") ?? ""
+    "$home/.config/meat-review/taste.md"
+}
+
+/// The shipped, personal and repository rules, each under its own heading.
+fn taste_text() -> str needs { std.sys.Env, std.sys.Fs } fails { Stop } {
+    let parts: Vec<str> = []
+    let places: Vec<(str, str)> = [("shipped", skill("references/taste.md")), ("yours", user_taste()), ("this repository", REPO_TASTE.clone())]
+    for (name, path) in places {
+        if !(std.sys.Fs.exists(path) ?? false) { continue }
+        let text = read(path)?
+        let body = ""
+        for line in text.trim().lines() {
+            if body.is_empty() && (line.starts_with("# ") || line.is_empty()) { continue }
+            body.push(if line.starts_with("## ") { "#$line\n" } else { "$line\n" })
+        }
+        parts.push("## Taste ($name: $path)\n\n${body.trim()}")
+    }
+    std.text.join(parts, "\n\n")
+}
+
+/// Puts a rule at the end of its section, adding the section when it is new.
+pub fn add_rule(text: str, section: str, rule: str) -> str {
+    let lines: Vec<str> = [l.clone() for l in text.trim_end().lines()]
+    let heading = "## $section"
+    let at = lines.len()
+    for i in 0..lines.len() { if lines[i] == heading { at = i + 1 } }
+    if at == lines.len() && (at == 0 || lines[at - 1] != heading) { return "${text.trim_end()}\n\n$heading\n\n- $rule\n" }
+    while at < lines.len() && !lines[at].starts_with("## ") { at += 1 }
+    while lines[at - 1].is_empty() { at -= 1 }
+    let head = std.text.join(lines.slice(0, at), "\n")
+    let tail = std.text.join(lines.slice(at, lines.len()), "\n")
+    "$head\n- $rule\n${if tail.is_empty() { "" } else { "$tail\n" }}"
+}
+
+pub fn taste(o: Opts) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    if o.rest.is_empty() || o.rest[0] == "show" {
+        say(taste_text()?)
+        return
+    }
+    let section = o.section.trim()
+    let rule = o.text.trim()
+    if o.rest[0] != "add" || section.is_empty() || rule.is_empty() { stop("usage: taste add --section NAME --text RULE [--repo]")? }
+    let path = if o.repo { REPO_TASTE.clone() } else { user_taste() }
+    let text = if std.sys.Fs.exists(path) ?? false { read(path)? } else { "# Taste\n\nMy review rules; meat-review appends them to its shipped taste.\n" }
+    save(path, add_rule(text, section, rule))?
+    say("added to $path under ## $section: - $rule")
+}
