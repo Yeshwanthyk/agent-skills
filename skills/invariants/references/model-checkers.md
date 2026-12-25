@@ -2,14 +2,14 @@
 
 Use the project's spec language. For a new interleaving model, start with TLA+. For a typed model or port, use [Spock](#spock). Turn counterexamples into [code replays](formal-modeling.md#feed-generated-tests).
 
-[The runner](../scripts/tla_chart.py) owns both pins. Read them with `tla_chart.py --version`. It builds EveryState with Git and Cargo and verifies Spock's release archive by SHA-256. To reuse matching binaries, set `EVERYSTATE` or `SPOCK` to their paths. Exit 3 reports the missing prerequisite and its fix.
+[The runner](../scripts/tla-chart) owns both pins. Read them with `tla-chart --version`. It builds EveryState with Git and Cargo and verifies Spock's release archive by SHA-256. To reuse matching binaries, set `EVERYSTATE` or `SPOCK` to their paths. Exit 3 reports the missing prerequisite and its fix.
 
 ## TLA+ with EveryState
 
 Start with [Skeleton.tla](../assets/tla/Skeleton.tla) and [its config](../assets/tla/Skeleton.cfg). Choose the smallest bounds that reproduce each scenario, including the known failure. Report bounds and constraints with the verdict. A smaller rerun answers a narrower question.
 
 ```sh
-python3 <invariants>/scripts/tla_chart.py run Spec.tla --require-rule Safe --viz chart.viz --fix Fixed.cfg
+<invariants>/scripts/tla-chart run Spec.tla --require-rule Safe --viz chart.viz --fix Fixed.cfg
 ```
 
 **Coverage.** Pass `--require-rule NAME` for each independently inventoried invariant or progress property. Both configs need named rules. A fix must retain all baseline rules, including deadlock checking if enabled. The runner removes each violated safety rule and reruns, then checks each progress property separately. Report `holds`, `broken` with a trace, or `not checked` with the reason for every rule.
@@ -18,9 +18,9 @@ Use `everystate test` to run a suite against expected outcomes. For a fix sharin
 
 ### Check the code against the model
 
-Log the initial state, then one JSON line where each action takes effect, e.g. `{"action":"Answer","params":["t1"],"state":{"credits":1}}`. Omitted fields are unconstrained. Run `tla_chart.py conform run.jsonl Spec.tla`. Exit 0 admits the observations, 12 admits them and breaks an invariant, and 20 identifies the first unmatched line. Check the instrumentation before allowing hidden steps or stuttering.
+Log the initial state, then one JSON line where each action takes effect, e.g. `{"action":"Answer","params":["t1"],"state":{"credits":1}}`. Omitted fields are unconstrained. Run `tla-chart conform run.jsonl Spec.tla`. Exit 0 admits the observations, 12 admits them and breaks an invariant, and 20 identifies the first unmatched line. Check the instrumentation before allowing hidden steps or stuttering.
 
-For TypeScript, regenerate `tla_chart.py types Spec.tla -o spec.types.ts` with the spec. Use `Step` at the logging boundary and exhaustively handle `State` variants. The inferred values reflect the explored bounds. Use the declared production domain for values beyond them.
+For TypeScript, regenerate `tla-chart types Spec.tla -o spec.types.ts` with the spec. Use `Step` at the logging boundary and exhaustively handle `State` variants. The inferred values reflect the explored bounds. Use the declared production domain for values beyond them.
 
 ### Statechart conventions
 
@@ -56,7 +56,7 @@ Select one model per runner invocation. Use `spock check Spec.spock` for the who
 | Question | Command |
 | --- | --- |
 | Does the selected instance violate a rule? | `spock check Spec.spock --model NAME --ignore-expect --json` |
-| Is safety inductive? | `spock prove Spec.spock --model NAME --ignore-expect --json` with Z3. Require nonempty obligations, all proved, and no unchecked scope. Check failed induction steps for reachability. |
+| Is safety inductive? | `spock prove Spec.spock --model NAME --ignore-expect --json`. Add `--solver z3` when Z3 is installed: it closes some obligations the built-in solver leaves `unknown`. Require nonempty obligations, all proved, and no unchecked scope. Check failed induction steps for reachability. |
 | Does a recorded execution match? | `spock trace Spec.spock run.jsonl --model NAME` with `--require-actions` and `--require-fields` for the promised observations |
 | Does an implementation pass the spec's test blocks? | `spock test Spec.spock` |
 

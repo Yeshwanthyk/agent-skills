@@ -9,14 +9,14 @@ Compared [pstack 0.15.51](https://github.com/cursor/plugins/blob/c0458dfddcfdf62
 | Upstream evidence | Local decision |
 | --- | --- |
 | [Reframe](https://github.com/cursor/plugins/blob/c0458dfddcfdf623f4dbba4d9a9421946462367f/pstack/skills/reframe/SKILL.md) resolves ambiguity, teaches terminology and rewrites the brief. | Added [Reframe](../../skills/reframe/SKILL.md) on explicit request. [Sharpen](../../skills/sharpen/SKILL.md) still improves the approach and executes the task. The [paired cases](../../eval/cases/direct.toml) check that distinction. |
-| [No-prose](https://github.com/cursor/plugins/blob/c0458dfddcfdf623f4dbba4d9a9421946462367f/pstack/skills/no-prose/SKILL.md) moves rules into executable checks and tests the value of remaining instructions. [Eval](https://github.com/cursor/plugins/blob/c0458dfddcfdf623f4dbba4d9a9421946462367f/pstack/skills/poteto-mode/playbooks/eval.md) adds comparison controls. | Keep [writing-for-agents](../../skills/writing-for-agents/SKILL.md) for pruning and [existing enforcement guidance](../../skills/yesh-router/references/principles/encode-lessons-in-structure.md). Updated [eval](../../skills/yesh-router/playbooks/eval.md) with negative controls, single-instruction comparisons and reversed judging order. A separate audit command would duplicate these until there is demand for repository-wide audits. |
+| [No-prose](https://github.com/cursor/plugins/blob/c0458dfddcfdf623f4dbba4d9a9421946462367f/pstack/skills/no-prose/SKILL.md) moves rules into executable checks and tests the value of remaining instructions. [Eval](https://github.com/cursor/plugins/blob/c0458dfddcfdf623f4dbba4d9a9421946462367f/pstack/skills/poteto-mode/playbooks/eval.md) adds comparison controls. | Keep [writing-for-agents](../../skills/writing-for-agents/SKILL.md) for pruning and [existing enforcement guidance](../../skills/correct/SKILL.md). Updated [eval](../../skills/yesh-router/playbooks/eval.md) with negative controls, single-instruction comparisons and reversed judging order. A separate audit command would duplicate these until there is demand for repository-wide audits. |
 | [Statechart](https://github.com/cursor/plugins/blob/c0458dfddcfdf623f4dbba4d9a9421946462367f/pstack/skills/statechart/SKILL.md) draws Lean proof dependencies and flags proof gaps. | [Lean guidance](../../skills/invariants/references/lean.md) already checks axioms, holes and witnesses. Consider a diagram for large proofs. Keep the existing [TLA+ chart runner](../../skills/invariants/references/model-checkers.md) for transition models. |
 | [Pstack catalog](https://github.com/cursor/plugins/blob/c0458dfddcfdf623f4dbba4d9a9421946462367f/pstack/README.md) separates verifier creation from upkeep and runtime symptoms from captured traces. | [Formal verification](../../skills/formal-verification-skill/SKILL.md) already branches on create, audit and repair. [Diagnose](../../skills/diagnose/SKILL.md) already routes live symptoms and trace files separately. Keep those entry points. |
 
 ## What changed in the tools
 
-- **Checked · [Spock 0.18.0](https://github.com/leostera/spock/blob/v0.18.0/crates/spock/SKILL.md).** The gift-card model expects a double credit. Default grading exits 0 for that violation. Raw grading exits 12. Even raw exit 0 can leave deadlock unchecked. [Runner regressions](../../skills/invariants/scripts/test_tla_chart.py) exercise both false passes. Use `check` for model suites and `test` for implementation test blocks.
-- **Checked · [EveryState 0.4.12](https://github.com/mattzcarey/everystate/releases/tag/v0.4.12).** Progress failures name the property. The [checkout mutant](../../skills/invariants/assets/tla/checkout/test_checkout.py) ends in stuttering. The runner now identifies the selected rule and reports the repeated final state. `everystate test GiftCard.tla --expect safety` discovered only the baseline. An explicit manifest with both configs exercised the fix too.
+- **Checked · [Spock 0.18.0](https://github.com/leostera/spock/blob/v0.18.0/crates/spock/SKILL.md).** The gift-card model expects a double credit. Default grading exits 0 for that violation. Raw grading exits 12. Even raw exit 0 can leave deadlock unchecked. [Runner regressions](../../skills/invariants/cli/cli_tests.blood) exercise both false passes. Use `check` for model suites and `test` for implementation test blocks.
+- **Checked · [EveryState 0.4.12](https://github.com/mattzcarey/everystate/releases/tag/v0.4.12).** Progress failures name the property. The [checkout mutant](../../skills/invariants/cli/cli_tests.blood) ends in stuttering. The runner now identifies the selected rule and reports the repeated final state. `everystate test GiftCard.tla --expect safety` discovered only the baseline. An explicit manifest with both configs exercised the fix too.
 - **Documented · [GPT-6.3 Astra prompting guidance](https://developers.openai.com/api/docs/guides/latest-model?model=gpt-6.3-astra#prompting-best-practices), consulted 15 December.** Preserve task-specific constraints and isolate the effect of instructions. Removed repeated setup commands, stale version copies and duplicate chart instructions. Router construction and case lint were checked. The impact on Astra's answers remains unmeasured.
 
 ## Instruction cost
@@ -25,25 +25,23 @@ Checked on 15 December against the local snapshot immediately before the second 
 
 | Text loaded | Before | After |
 | --- | ---: | ---: |
-| Powerball body with paths expanded by [build-mode.py](../../scripts/build-mode.py) against the same checkout | 4,599 | 2,064 |
+| Powerball body with paths expanded by [`skills mode`](../../scripts/skills) against the same checkout | 4,599 | 2,064 |
 | [How](../../skills/how/SKILL.md), including frontmatter | 2,046 | 531 |
 | [Viz](../../skills/viz/SKILL.md) basic flow, formerly including the graph grammar | 4,861 | 735 |
-| Viz Gantt chart, formerly including the chart grammar, now including the output of `viz.py example gantt` | 3,499 | 843 |
+| Viz Gantt chart, formerly including the chart grammar, now including the output of `viz example gantt` | 3,499 | 843 |
 
 Count each file or command output with `len(tiktoken.get_encoding("o200k_base").encode_ordinary(text))` and sum the inputs for the selected path. For Powerball, count from `# Yesh Router` onward. Absolute paths vary by installation. The [principle index](../../skills/yesh-router/references/principles.md) now loads on demand. Advanced diagrams may still require a [grammar section](../../skills/viz/references/grammar.md).
 
 ## Reproduce
 
-Run from the repository root with Python 3.11+, Git, Cargo and Z3 for the inductive proof.
+Run from the repository root with [Blood](https://github.com/anomalyco/blood), Git, Cargo and Z3 for the inductive proof.
 
 ```sh
-python3 scripts/check-skill-routing.py
-python3 -m eval.skilleval lint
-python3 -m unittest discover -s skills/viz/scripts/test
-python3 skills/invariants/scripts/tla_chart.py --version
-python3 skills/invariants/scripts/test_tla_chart.py
-python3 skills/invariants/scripts/test_rule_coverage.py
-python3 skills/invariants/assets/tla/checkout/test_checkout.py
+scripts/skills check
+scripts/skills eval lint
+(cd skills/viz/cli && blood test)
+skills/invariants/scripts/tla-chart --version
+(cd skills/invariants/cli && blood test)
 ```
 
 The [gift-card walkthrough](../../skills/invariants/assets/tla/giftcard/README.md) shows the cross-engine replay. Its logs are examples. Application conformance requires observations from the actual application.

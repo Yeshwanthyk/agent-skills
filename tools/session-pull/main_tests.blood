@@ -1,0 +1,60 @@
+namespace session_pull
+
+test "claude: user text, tool call, error and interrupt" {
+    let src = r#"{"type":"user","cwd":"/w","timestamp":"t","message":{"role":"user","content":"fix it"}}
+{"type":"assistant","message":{"role":"assistant","model":"m","content":[{"type":"tool_use","name":"Read","input":{"file_path":"/x/skills/how/SKILL.md"}}]}}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","is_error":true,"content":"boom"}]}}
+{"type":"user","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]}}
+not json
+"#
+    let (d, bad) = digest(std.bytes.of_str(src), "claude")
+    assert d.users == 1
+    assert d.tools == 1
+    assert d.errors == 1
+    assert d.interrupts == 1
+    assert bad == 1
+    assert d.skills == ["how/SKILL.md"]
+    assert d.body.starts_with("U> fix it\n")
+    assert d.body.contains("X> boom")
+}
+
+test "codex: agent-sent prompt marks the session and is not a user message" {
+    let src = r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"[T3 Code: the agent in T3 thread sent this]"}]}}
+"#
+    let (d, _) = digest(std.bytes.of_str(src), "codex")
+    assert d.origin == "agent"
+    assert d.users == 0
+}
+
+test "redacts credentials and emails, keeps paths, hashes and ids" {
+    assert redact("API_KEY=abcd1234efgh5678 ok") == "API_KEY=[REDACTED] ok"
+    assert redact("Authorization: Bearer abcdefgh12345") == "Authorization: Bearer [REDACTED]"
+    assert redact("mail a.b@c.com now") == "mail [REDACTED] now"
+    assert redact("ghp_abcdefghijklmnop1234") == "[REDACTED]"
+    assert redact("https://h.example/#code=74c93aaac31a7dd3 x") == "https://h.example/#code=[REDACTED] x"
+    assert redact("open /?pair=KFMF-DVEY now") == "open /?pair=[REDACTED] now"
+    assert redact("PAN ABCDE1234F, due") == "PAN [REDACTED], due"
+    let keep = "see /Users/x/skills/how/SKILL.md at fee90e3 token count 12"
+    assert redact(keep) == keep
+}
+
+test "clip cuts at a character boundary" {
+    assert clip("héllo", 2).starts_with("h [+")
+}
+
+test "records how a skill was loaded" {
+    let src = r#"{"type":"user","message":{"role":"user","content":"<command-name>/viz</command-name>"}}
+{"type":"assistant","message":{"role":"assistant","model":"m","content":[{"type":"tool_use","name":"Skill","input":{"skill":"how","args":"x"}}]}}
+"#
+    let (d, _) = digest(std.bytes.of_str(src), "claude")
+    assert d.skills == ["typed:viz", "called:how"]
+}
+
+test "codex: a failed tool script is an error, a completed one is not" {
+    let src = r#"{"type":"response_item","payload":{"type":"custom_tool_call_output","output":[{"type":"input_text","text":"Script failed: boom"}]}}
+{"type":"response_item","payload":{"type":"custom_tool_call_output","output":[{"type":"input_text","text":"Script completed"}]}}
+"#
+    let (d, bad) = digest(std.bytes.of_str(src), "codex")
+    assert bad == 0
+    assert d.errors == 1
+}

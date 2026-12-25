@@ -21,11 +21,9 @@ Read recent commits, reverts, fix-ups, review comments, the repo's agent instruc
 3. **Tests.** Test the behavior. Fix or delete any test that would still pass if every function it calls returned nothing.
 4. **Docs or agent rules last**, only for judgment calls. Nothing fails when an agent skips them.
 
-The [encode-lessons-in-structure principle](../yesh-router/references/principles/encode-lessons-in-structure.md) explains the ordering.
-
 ## Fix and prove
 
-Unless the user asked for findings only, fix the most frequent classes now, one commit each. When choosing what a new test or check asserts, read [test-behavior](../yesh-router/references/principles/test-behavior.md). Prove each new check fails on a real past mistake: reapply the old code or a minimal copy of it and show the red output. Run the same command locally and in CI. Exceptions go on the offending line with a reason, an expiry date, and a human's approval.
+Unless the user asked for findings only, fix the most frequent classes now, one commit each. Prove each new check fails on a real past mistake: reapply the old code or a minimal copy of it and show the red output. Run the same command locally and in CI. Exceptions go on the offending line with a reason, an expiry date, and a human's approval.
 
 ## Keep the rule table
 

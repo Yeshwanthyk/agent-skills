@@ -1,6 +1,6 @@
 # cowt: copy-on-write git worktrees
 
-In a repo set up with `cowt init`, every new git worktree gets the main checkout's `node_modules` (and any paths you configure) as an APFS clone, then runs the repo's setup hooks. It doesn't matter what created the worktree: plain `git worktree add`, T3 Code, Claude Code, opencode, or an agent. A 1.4 GB, 80k-file `node_modules` (scotty) seeds in about 1s, and nothing extra goes on disk until a file changes.
+In a repo set up with `cowt init`, every new git worktree gets the main checkout's installed dependencies (`node_modules`, `.venv`, Cargo `target/`, and any paths you configure) as an APFS clone, then runs the repo's setup hooks. It doesn't matter what created the worktree: plain `git worktree add`, T3 Code, Claude Code, opencode, or an agent. A 1.4 GB, 80k-file `node_modules` (scotty) seeds in about 1s, and nothing extra goes on disk until a file changes.
 
 It borrows from [anomalyco/rift](https://github.com/anomalyco/rift): instant copy-on-write, lifecycle hooks, the path on stdout, carrying your working state, trash plus `gc`, and shell `cd`. Rift itself doesn't fit here. It makes detached directory copies instead of git worktrees, it rejects linked worktrees, it skips `node_modules` unless you pass `--copy-all`, and its tool integration is an opencode plugin. cowt keeps real git worktrees and hooks into git, so any tool that uses git gets it.
 
@@ -16,7 +16,7 @@ cowt init <repo>...   # each repo whose worktrees should be seeded
 
 Repo hooks call `~/.local/bin/cowt`, so updating the skills updates every repo.
 
-It needs macOS on APFS or Linux on a reflink filesystem (btrfs, XFS), plus `git` and `/usr/bin/python3`, which ship with the Xcode command line tools. If `python3` is missing on macOS, it falls back to `cp -c -R`, which is about 10x slower. On Linux, see [Linux](#linux-btrfs-and-xfs).
+It needs `git`, [Blood](https://github.com/anomalyco/blood) and macOS on APFS or Linux on a reflink filesystem (btrfs, XFS). The first run after an update compiles cowt, about 4s, into `~/.cache/agent-skills`. Without Blood, `git worktree add` still succeeds, the hook prints why nothing was seeded, and `cowt seed <path>` finishes the job once Blood is there. On Linux, see [Linux](#linux-btrfs-and-xfs).
 
 Optional: `eval "$(cowt shell-init zsh)"` in `.zshrc` makes `cowt create` and `cowt remove` cd for you.
 
@@ -59,6 +59,7 @@ A tool that creates worktrees without a checkout (`--no-checkout`) can call `cow
 	path = .env                # a path or glob relative to the root
 	path = apps/*/.env.local
 	cargo = false              # skip the Cargo target/ clone (on by default)
+	python = false             # skip Python virtual environments (on by default)
 	cargowait = 5              # seconds to wait for a running cargo build to release target/ (default 5)
 [hook]
 	precreate = pnpm run check                       # in the source; failure creates nothing (cowt create only)
@@ -72,12 +73,18 @@ Hooks run through `$SHELL -lc`, so they see your login PATH even inside a git ho
 
 ## Which checkout donates
 
-Each cloned directory (`node_modules`, a Cargo `target/`, any `copy.name`) can come from the main checkout or any other worktree of the repo. For each one, cowt finds the nearest lockfile at or above it in the new worktree (`Cargo.lock` for `target/`; `pnpm-lock.yaml`, `package-lock.json`, `yarn.lock`, `bun.lock`, `uv.lock`, `poetry.lock`, `Gemfile.lock` and similar otherwise) and picks, in order:
+Each cloned directory (`node_modules`, a Cargo `target/`, a `.venv`, any `copy.name`) can come from the main checkout or any other worktree of the repo. For each one, cowt finds the nearest lockfile at or above it in the new worktree of the same ecosystem (`Cargo.lock` for `target/`, `uv.lock` or `poetry.lock` and similar for `.venv`, `pnpm-lock.yaml`, `bun.lock` and similar for `node_modules`) and picks, in order:
 
 1. a checkout whose copy of that lockfile is byte-identical, a btrfs subvolume first, then the most recent install or build (`.modules.yaml`, `.package-lock.json` or `.yarn-state.yml` for node; `target/*/deps` and `.fingerprint` for Cargo);
 2. otherwise the main checkout, then the rest, most recent first. This is drift: cowt logs it and runs `hook.drift`.
 
 A directory that exists only in another worktree, say a `target/` that main never built, is still cloned. `copy.path` entries always come from the main checkout. A failing `postcreate` leaves the worktree in place and prints the `cowt seed` command to rerun.
+
+## What a seed never does
+
+- Clone something the new branch does not ignore. Only git-ignored paths are seeded, so `git status` stays clean.
+- Leave half a directory. Each clone is prepared out of sight and moved into place in one step; a path that appeared meanwhile is kept.
+- Fall back to a full copy. If a clone fails, cowt says so, exits 1, and leaves the worktree unmarked so `cowt seed` can retry.
 
 ## Limits
 
@@ -124,3 +131,17 @@ The seeded time is the workspace's own crates, which rebuild on every new checko
 The cloned `target/debug/incremental` gives little: 22.4s with it, 23.3s without, within run-to-run noise. It is kept because a clone costs no disk until written.
 
 kache goes further: a content-addressed store shared by every checkout, hits after the branches diverge, remote caches, and C/C++. It needs no cowt support. If kache is installed, cowt's clone means kache's own seeding has nothing to do, and its artifact cache still serves the misses.
+
+## Python: virtual environments
+
+A `.venv` or `venv` that holds a `pyvenv.cfg` is cloned by default. A plain copy is wrong: its scripts, `activate`, `.pth` files and editable installs name the checkout they came from, so `pytest` in the worktree would test main's code. cowt rewrites those paths to the worktree before the environment appears there. Binaries and the donor are never touched. `copy.python = false` turns it off.
+
+`uv sync` afterwards is quick, but does not repair such a copy by itself: third-party script headers and `activate` keep the old path.
+
+## Other toolchains
+
+| Toolchain | What to do |
+| --- | --- |
+| Blood | nothing: compiled code is in a per-user cache every worktree shares |
+| Swift | `copy.name = node_modules .build` if builds are slow. One package went from 3.4s to 2.4s |
+| Anything else with an ignored build directory | add it to `copy.name`, then check that a build in the worktree uses the worktree's sources |

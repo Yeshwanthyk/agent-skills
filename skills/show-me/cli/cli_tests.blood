@@ -1,0 +1,37 @@
+namespace pr_cards
+
+fn refused(spec: str) -> str {
+    try { schema(spec, "s.json")? } catch { Stop { msg } => msg.clone() }
+}
+
+test "marks come from comparing base and head" {
+    let out = schema(r#"{"base_ref":"main","tables":[{"name":"T","base":{"same":"int","was":"int","gone":"int"},"head":{"same":"int","was":"text","fresh":"int"},"notes":{"gone":"a < b"}}]}"#, "s")?
+    assert out.contains("<div class=\"row base\"><span class=\"n\">same</span></div>")
+    assert out.contains("<div class=\"row chg\"><span class=\"n\">was text</span><span class=\"d\">was int</span></div>")
+    assert out.contains("<div class=\"row rem\"><span class=\"n\">gone int</span><span class=\"d\">a &lt; b</span></div>")
+    assert out.contains("<div class=\"row add\"><span class=\"n\">fresh int</span>") && out.contains("vs main")
+}
+
+test "a null side is a new or deleted table" {
+    let out = schema(r#"{"base_ref":"m","tables":[{"name":"N","base":null,"head":{}},{"name":"O","pill":"p","base":{},"head":null}]}"#, "s")?
+    assert out.contains("+ N<span class=\"pill add\">new</span>") && out.contains("deleted · p")
+}
+
+test "a bad spec says what is wrong" {
+    assert refused(r#"{"tables":[]}"#).contains("base_ref is required")
+    assert refused(r#"{"base_ref":"m","tables":[{"name":"T","head":{},"notes":{"x":"y"}}]}"#) == "T: notes for fields in neither base nor head: x"
+    assert refused("{").starts_with("s.json: ")
+}
+
+test "a card carries no style or script of its own" {
+    for bad in ["<SCRIPT>", "<style>", "<link>", "<b style = 'x'>", "<img src= \"https://x\">", "<a href=http://x>"] {
+        assert forbidden(bad) is .Some(_)
+    }
+    assert forbidden("<b class=t>restyle=1 style src=local.png</b>") is .None
+}
+
+test "JSON keeps short values on one line and colours each token" {
+    let c = std.json.Cursor.new(std.bytes.of_str(r#"{"a":{"b":[1,true]},"c":"x\"<"}"#))
+    assert pretty(c, 0)? == "{\n  \"a\": {\n    \"b\": [1, true]\n  },\n  \"c\": \"x\\\"<\"\n}"
+    assert colour("{ \"a\": -1, \"b\": \"x:\" }") == "{ <span class=k>&quot;a&quot;</span>: <span class=v>-1</span>, <span class=k>&quot;b&quot;</span>: <span class=s>&quot;x:&quot;</span> }"
+}

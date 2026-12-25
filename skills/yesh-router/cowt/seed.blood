@@ -1,0 +1,141 @@
+/// `cowt seed`: fills a new worktree from the repo's other checkouts, then runs its hooks.
+namespace cowt_cli
+
+/// How seeding one item went.
+@derive(Copy)
+enum Outcome { Cloned, Drift, Skipped }
+
+pub fn stamp_of(git_dir: str) -> str { "$git_dir/cowt-seeded" }
+
+pub fn seed(r: Repo, c: Config, force: bool) needs { System } fails { Stop } {
+    if !r.is_linked() { fail Stop { msg: "${r.root} is the main checkout, not a linked worktree" } }
+    let drift: Vec<str> = []
+    // Git keeps this file for the worktree's whole life; holding it makes a second seed wait and then find the stamp.
+    let gate = try std.sys.Fs.open("${r.git_dir}/commondir", .Read)
+    let .Ok(fd) = move gate else { fail Stop { msg: "cannot read ${r.git_dir}" } }
+    let held = try std.sys.Fs.lock(fd, .Exclusive)
+    if held is .Err(_) { say("cannot lock ${r.git_dir}; another seed could run at the same time") }
+    if !force && present(stamp_of(r.git_dir)) {
+        std.sys.Fs.close_quiet(move fd)
+        say("already seeded: ${r.root}")
+        return
+    }
+    let failed = fill(r, c, mut drift)
+    if failed == 0 {
+        let marked = try std.sys.Fs.write(stamp_of(r.git_dir), [])
+        if marked is .Err(_) { say("could not mark ${r.root} as seeded") }
+    }
+    std.sys.Fs.close_quiet(move fd)
+
+    let ev = Event { main: r.main(), tree: r.root.clone(), branch: r.branch(), drift: std.text.join(drift, "\n") }
+    if !drift.is_empty() { run_hooks("drift", c, ev, r.root)? }
+    run_hooks("postcreate", c, ev, r.root)?
+    if failed > 0 { fail Stop { msg: "$failed not cloned; rerun: cowt seed ${r.root}" } }
+}
+
+/// Clones everything the worktree lacks; returns how many clones failed and adds what needs an install to `drift`.
+fn fill(r: Repo, c: Config, mut drift: Vec<str>) -> u64 needs { System } {
+    let main = r.main()
+    let roots = [t.path.clone() for t in r.trees if t.path != r.root && is_dir(t.path)]
+    let stage = stage_for(r)
+    let wait = std.time.seconds(std.num.parse_i64(c.last("copy.cargowait", "5")) ?? 5)
+    let (cloned, failed) = (0u64, 0u64)
+    for i in missing(r.root, roots, items(main, roots, wanted(c))) {
+        let done = try seed_item(i, r.root, main, roots, stage, wait)
+        match done {
+            .Ok(.Skipped) => {}
+            .Ok(o) => {
+                cloned += 1
+                if o is .Drift { drift.push(i.rel.clone()) }
+            }
+            .Err(e) => {
+                say(e.msg)
+                failed += 1
+                drift.push(i.rel.clone())
+            }
+        }
+    }
+    say("seeded ${r.root} ($cloned cloned)")
+    failed
+}
+
+/// Beside the worktree's git files, or in the worktree when those are on another disk: a move cannot cross disks.
+fn stage_for(r: Repo) -> str needs { std.sys.Fs } {
+    let (a, b) = (try std.sys.Fs.stat(r.git_dir), try std.sys.Fs.stat(r.root))
+    if a is .Ok(x) && b is .Ok(y) && x.dev == y.dev { "${r.git_dir}/cowt-stage" } else { "${r.root}/.cowt-stage" }
+}
+
+/// The items this worktree has room for: not there yet, in a real folder of its own, and ignored by its branch.
+fn missing(tree: str, roots: [str], move all: Vec<Item>) -> Vec<Item> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let fits: Vec<Item> = []
+    let real = resolved(tree)
+    for i in all {
+        let dir = parent_of("/${i.rel}")
+        if present("$tree/${i.rel}") { say("keep ${i.rel}: already present") } else if resolved("$tree$dir") == std.path.normalize("$real$dir") { fits.push(i.clone()) }
+    }
+    // Without --no-index git reads the index, which wakes a file monitor for this new worktree (0.3s).
+    // Paths the config lists are the repo's own choice; directories cowt found must not show up in git status.
+    let args: Vec<str> = ["-c", "core.quotePath=false", "check-ignore", "--no-index", "--"]
+    for i in fits { if !(i.kind is .Path) { args.push("${i.rel}/") } }
+    if args.len() == 5 { return move fits }
+    let ignored = (git(tree, args) ?? "").lines()
+    let out: Vec<Item> = []
+    for i in fits {
+        if i.kind is .Path || ignored.contains("${i.rel}/") || roots.any({ d => ignores_itself("$d/${i.rel}") }) { out.push(i.clone()) } else { say("skip ${i.rel}: this branch does not ignore it") }
+    }
+    move out
+}
+
+fn resolved(path: str) -> str needs { std.sys.Fs } {
+    let r = try std.sys.Fs.resolve(path)
+    if r is .Ok(p) { p.clone() } else { "" }
+}
+
+/// Tools such as uv write a `.gitignore` holding `*` into the directory they make.
+fn ignores_itself(dir: str) -> bool needs { std.sys.Fs } {
+    text_of("$dir/.gitignore").lines().contains("*")
+}
+
+fn seed_item(i: Item, tree: str, main: str, roots: [str], stage: str, wait: std.time.Duration) -> Outcome
+    needs { System } fails { Stop } {
+    if i.kind is .Path {
+        place(Job { donor: main.clone(), tree: tree.clone(), rel: i.rel.clone(), stage: stage.clone() })?
+        return .Cloned
+    }
+    let lock = lock_of(tree, i)
+    let all = donors_of(i, tree, main, roots, lock)
+    let deadline = std.sys.Clock.now() + wait.ns.cast_unsigned()
+    for matching in [true, false] {
+        let group = [d.root.clone() for d in all if d.matches == matching]
+        while !group.is_empty() {
+            for donor in group {
+                let locks: Vec<str> = if i.kind is .Cargo { cargo_locks("$donor/${i.rel}") } else { [] }
+                if !place_holding(locks, Job { donor: donor.clone(), tree: tree.clone(), rel: i.rel.clone(), stage: stage.clone() })? { continue }
+                if donor != main { say("clone ${i.rel} from $donor") }
+                if matching { return .Cloned }
+                let .Some(l) = lock else { return .Cloned }
+                say("${i.rel}: $l matches no checkout; cloned from $donor")
+                return .Drift
+            }
+            if std.sys.Clock.now() >= deadline { break }
+            std.sys.Clock.sleep(std.time.millis(100))
+        }
+    }
+    say("skip ${i.rel}: a cargo build holds it in every checkout")
+    .Skipped
+}
+
+/// Clones while sharing every lock in `locks`, so cargo cannot start writing halfway; false when a build holds one.
+fn place_holding(locks: [str], j: Job) -> bool needs { System } fails { Stop } {
+    if locks.len() == 0 {
+        place(j)?
+        return true
+    }
+    let opened = try std.sys.Fs.open(locks[0], .Read)
+    let .Ok(fd) = move opened else { return place_holding(locks[1..], j)? }
+    let held = try std.sys.Fs.lock(fd, .SharedNonBlocking)
+    let busy = if held is .Err(e) { e.kind is .WouldBlock } else { false }
+    let r: std.Result<bool, Stop> = if busy { .Ok(false) } else { try place_holding(locks[1..], j) }
+    std.sys.Fs.close_quiet(move fd)
+    r?
+}

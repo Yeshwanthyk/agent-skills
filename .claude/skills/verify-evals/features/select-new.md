@@ -11,16 +11,16 @@ Pick only the newest eval cases and show whether they test the skills that chang
 
 ## User entry points
 
-- `select_new.py` with the default base `HEAD` (uncommitted work).
-- `select_new.py --base <ref>` (a committed range).
-- `select_new.py --ids` (ids only, for scripting).
+- `scripts/skills eval new` with the default base `HEAD` (uncommitted work).
+- `scripts/skills eval new --base <ref>` (a committed range).
+- `scripts/skills eval new --ids` (ids only, for scripting).
 
 ## Drive
 
 ```sh
-python3 .claude/skills/verify-evals/scripts/select_new.py
-python3 .claude/skills/verify-evals/scripts/select_new.py --base HEAD~1
-python3 .claude/skills/verify-evals/scripts/select_new.py --ids
+scripts/skills eval new
+scripts/skills eval new --base HEAD~1
+scripts/skills eval new --ids
 ```
 
 ## Proof

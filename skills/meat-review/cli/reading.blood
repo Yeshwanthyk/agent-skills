@@ -1,0 +1,269 @@
+/// The reviewer's reading: its JSON shape, what is filled in for them, and the checks against git.
+namespace meat_review
+
+@derive(std.Json, Copy)
+pub struct Fold { pub start: u64 = 0, pub end: u64 = 0 }
+
+@derive(std.Json)
+pub struct Keep {
+    pub step: u64 = 0,
+    pub side: str = "new",
+    pub start: u64 = 0,
+    pub end: u64 = 0,
+    pub note: str = "",
+    pub fold: Vec<Fold> = [],
+}
+
+@derive(std.Json)
+pub struct Item {
+    pub path: str = "",
+    pub kind: str = "",
+    pub verdict: str = "",
+    pub reason: str = "",
+    pub keep: Vec<Keep> = [],
+}
+
+@derive(std.Json)
+pub struct Finding {
+    pub id: str = "",
+    pub file: str = "",
+    pub side: str = "new",
+    pub line: u64 = 0,
+    @std.Json(rename: "endLine")
+    pub end_line: u64 = 0,
+    pub severity: str = "note",
+    pub area: str = "bug",
+    pub title: str = "",
+    pub text: str = "",
+}
+
+@derive(std.Json)
+pub struct TestCase {
+    pub id: str = "",
+    pub file: str = "",
+    pub line: u64 = 0,
+    pub name: str = "",
+    pub proves: str = "",
+    pub verdict: str = "",
+    pub why: str = "",
+}
+
+@derive(std.Json)
+pub struct Step { pub title: str = "", pub viz: str = "", pub why: str = "", pub check: str = "" }
+
+@derive(std.Json)
+pub struct Reading {
+    pub tier: str = "M",
+    pub summary: str = "",
+    pub flow: str = "",
+    pub steps: Vec<Step> = [],
+    pub files: Vec<Item> = [],
+    pub findings: Vec<Finding> = [],
+    pub tests: Vec<TestCase> = [],
+}
+
+pub fn parse(path: str) -> Reading needs { std.sys.Fs } fails { Stop } {
+    let text = read(path)?
+    let .Some((_, rest)) = cut(text, "{") else { fail Stop { msg: "$path: no JSON object" } }
+    let .Some((body, _)) = cut_last(rest, "}") else { fail Stop { msg: "$path: no JSON object" } }
+    let json = "{$body}"
+    try { std.json.decode(json)? } catch { bad => { fail Stop { msg: "$path: ${bad.format_in(json)}" } } }
+}
+
+pub fn file_index(c: Change, path: str) -> Option<u64> {
+    for i in 0..c.files.len() { if c.files[i].path == path { return .Some(i) } }
+    .None
+}
+
+/// Fills in what git and the paths already settle, so a reading holds only judgement.
+/// Returns notes on what is still missing.
+pub fn fill(mut r: Reading, c: Change) -> Vec<str> {
+    let notes: Vec<str> = []
+    let listed: Set<str> = Set.new()
+    for item in mut r.files {
+        listed.insert(item.path.clone())
+        if item.kind.is_empty() {
+            let generated = if file_index(c, item.path) is .Some(i) { c.files[i].generated } else { false }
+            let known = kind_of(item.path, generated)
+            item.kind = if !known.is_empty() { known } else if item.keep.is_empty() { "supporting" } else { "core" }
+        }
+        if item.verdict.is_empty() { item.verdict = if item.keep.is_empty() { "skip" } else { "look" } }
+    }
+    let missing: Vec<str> = []
+    for f in c.files {
+        if listed.contains(f.path) { continue }
+        let kind = if f.added + f.removed == 0 && f.status == "R" { "mechanical" } else { kind_of(f.path, f.generated) }
+        if one_of(kind, ["generated", "tests", "docs", "mechanical"]) {
+            r.files.push(Item { path: f.path.clone(), kind, verdict: "skip" })
+        } else { missing.push(f.path.clone()) }
+    }
+    if !missing.is_empty() { notes.push("not covered: ${std.text.join(missing, ", ")}") }
+    let judged: Set<str> = Set.new()
+    for t in mut r.tests {
+        for k in c.cases {
+            if t.id == k.id || (t.id.is_empty() && t.file == k.path && t.line == k.line) {
+                judged.insert(k.id.clone())
+                t.file = k.path.clone()
+                t.line = k.line
+                t.name = k.name.clone()
+            }
+        }
+    }
+    let open = ["${k.id} ${k.name}" for k in c.cases if !judged.contains(k.id)]
+    if !open.is_empty() { notes.push("tests without a verdict: ${std.text.join(open, "; ")}") }
+    for i in 0..r.findings.len() { if r.findings[i].id.is_empty() { r.findings[i].id = "x${i + 1}" } }
+    notes
+}
+
+/// The files a reading points into.
+pub fn pointed(r: Reading, c: Change) -> Vec<u64> {
+    let names: Set<str> = Set.new()
+    for i in r.files { if !i.keep.is_empty() { names.insert(i.path.clone()) } }
+    for x in r.findings { names.insert(x.file.clone()) }
+    for t in r.tests { names.insert(t.file.clone()) }
+    [i for i in 0..c.files.len() if names.contains(c.files[i].path)]
+}
+
+fn expect_one(name: str, value: str, words: [str], mut errors: Vec<str>) {
+    if one_of(value, words) { return }
+    let all: Vec<str> = [w.clone() for w in words]
+    errors.push("$name must be one of ${std.text.join(all, ", ")}")
+}
+
+fn side_len(s: Source, side: str) -> u64 { if side == "old" { s.old.len() } else { s.new.len() } }
+
+fn check_keep(path: str, k: Keep, limit: u64, mut errors: Vec<str>) {
+    let (s, e) = (k.start, k.end)
+    expect_one("$path: side", k.side, ["new", "old"], mut errors)
+    if s < 1 || s > e {
+        errors.push("$path: keep $s-$e must be 1 <= start <= end")
+        return
+    }
+    if e > limit { errors.push("$path: ${k.side} $s-$e is past line $limit") }
+    for f in k.fold {
+        if f.end <= f.start { errors.push("$path: fold ${f.start}-${f.end} must cover at least two lines") }
+        else if f.start < s || f.end > e { errors.push("$path: fold ${f.start}-${f.end} is outside its keep range $s-$e") }
+    }
+}
+
+fn check_steps(r: Reading, mut errors: Vec<str>) {
+    let small = r.tier == "S"
+    if !small && r.steps.is_empty() { errors.push("tier ${r.tier} needs steps: one per core piece, in the order to read them") }
+    if !small && !r.flow.contains("==") { errors.push("tier ${r.tier} needs flow: viz source with an == graph section") }
+    for i in 0..r.steps.len() {
+        let s = r.steps[i]
+        let words = std.text.split_whitespace(s.title).len()
+        if words == 0 { errors.push("step ${i + 1}: title must be a few words") }
+        if words > 4 { errors.push("step ${i + 1}: title \"${s.title}\" is over 4 words") }
+        if !small && s.check.trim().is_empty() { errors.push("step ${i + 1}: check must say what the reader verifies here") }
+    }
+}
+
+/// Everything in the reading that does not match the change.
+pub fn validate(r: Reading, sources: Map<str, Source>, c: Change) -> Vec<str> {
+    let errors: Vec<str> = []
+    if r.summary.trim().is_empty() { errors.push("summary is missing") }
+    expect_one("tier", r.tier, ["S", "M", "L"], mut errors)
+    check_steps(r, mut errors)
+    let used: Set<u64> = Set.new()
+    for item in r.files {
+        let p = item.path
+        if file_index(c, p).is_none() {
+            errors.push("$p: not in this change")
+            continue
+        }
+        expect_one("$p: kind", item.kind, ["core", "supporting", "tests", "config", "docs", "mechanical", "generated"], mut errors)
+        expect_one("$p: verdict", item.verdict, ["look", "skim", "skip"], mut errors)
+        for k in item.keep {
+            if !r.steps.is_empty() && (k.step < 1 || k.step > r.steps.len()) { errors.push("$p: keep ${k.start}-${k.end} needs step 1-${r.steps.len()}") }
+            used.insert(k.step)
+            if sources.get_view(p) is .Some(s) { check_keep(p, k, side_len(s, k.side), mut errors) }
+        }
+    }
+    for x in r.findings {
+        let .Some(s) = sources.get_view(x.file) else {
+            errors.push("${x.id}: ${x.file} is not in this change")
+            continue
+        }
+        let limit = side_len(s, x.side)
+        let end = if x.end_line == 0 { x.line } else { x.end_line }
+        if x.line < 1 || end < x.line || end > limit { errors.push("${x.id}: ${x.side} line ${x.line}-$end is outside 1-$limit") }
+        expect_one("${x.id}: side", x.side, ["new", "old"], mut errors)
+        expect_one("${x.id}: severity", x.severity, ["risk", "question", "note"], mut errors)
+        expect_one("${x.id}: area", x.area, ["bug", "quality", "structure", "tests"], mut errors)
+    }
+    for t in r.tests {
+        let name = if t.name.is_empty() { "test ${t.id}" } else { "test \"${t.name}\"" }
+        expect_one("$name: verdict", t.verdict, ["real", "weak", "fake"], mut errors)
+        if sources.get_view(t.file) is .Some(s) {
+            if t.line < 1 || t.line > s.new.len() { errors.push("$name: line ${t.line} is outside 1-${s.new.len()}") }
+        } else { errors.push("$name: ${if t.file.is_empty() { "no changed test has this id" } else { "${t.file} is not in this change" }}") }
+    }
+    for n in 1..r.steps.len() + 1 { if !used.contains(n) { errors.push("step $n: no kept range points at it (give a keep \"step\": $n)") } }
+    errors
+}
+
+/// Parses the flow with the viz skill. Errors stop the review; loose citations come back as notes,
+/// since a removed node's citation points at the old file.
+fn check_flow(r: Reading, mut errors: Vec<str>, mut notes: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Stop } {
+    if r.flow.trim().is_empty() { return }
+    let path = "/tmp/meat-review/flow-${std.hash.wyhash(r.flow, 0)}.viz"
+    save(path, "${r.flow.trim()}\n")?
+    let viz = skill("../viz/scripts/viz")
+    let parsed = run(viz, ["check", path.clone()])?
+    if !ok(parsed) {
+        for l in "${parsed.stdout}${parsed.stderr}".trim().lines() { errors.push("flow: $l") }
+        return
+    }
+    let refs = run(viz, ["check", "--refs", path.clone()])?
+    if !ok(refs) { for l in "${refs.stdout}${refs.stderr}".trim().lines() { notes.push("flow $l") } }
+}
+
+/// Whether the reading shows any of `from..=to` on one side of a file.
+fn shows(r: Reading, path: str, side: str, from: u64, to: u64) -> bool {
+    for i in r.files {
+        if i.path != path { continue }
+        for k in i.keep { if k.side == side && k.start <= to && k.end >= from { return true } }
+    }
+    false
+}
+
+fn retention(r: Reading, c: Change, sources: Map<str, Source>, mut notes: Vec<str>) {
+    let (shown, total) = visible(r, c, sources)
+    // Advisory, never a quota.
+    if total >= 40 && shown >= 20 && (shown >= 80 || shown * 100 >= total * 45) {
+        notes.push("$shown of $total changed lines stay visible, which is a lot. Reconsider repeated call-site edits after one representative, default context, duplicate test setup or cases, and long literal tables that could fold. Keep every distinct contract, condition, effect, stimulus and outcome.")
+    }
+    for m in moves(c) {
+        if shows(r, m.from, "old", m.a, m.a_end) != shows(r, m.to, "new", m.b, m.b_end) {
+            notes.push("move shown on one side only: ${show_move(m)} (keep both, or say 'moved from …' in the note)")
+        }
+    }
+}
+
+/// `show` and `publish`: both refuse a reading that does not match git.
+pub fn reading_cmd(cmd: str, move c: Change, o: Opts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop } {
+    let r = parse(o.rest[0])?
+    let notes = fill(mut r, c)
+    let src = sources(c, pointed(r, c))?
+    let errors = validate(r, src, c)
+    let partial = !o.only.is_empty()
+    if !partial { check_flow(r, mut errors, mut notes)? }
+    if !errors.is_empty() { stop("Reading does not match the change:\n  ${std.text.join(errors, "\n  ")}")? }
+    if cmd == "publish" {
+        publish(r, o)?
+        return 0
+    }
+    if !partial {
+        retention(r, c, src, mut notes)
+        for n in notes { std.sys.Stdio.eprintln("note: $n") }
+    }
+    let v = View { reading: r, change: c, sources: src, rev: o.scope.rev.clone() }
+    if o.page.is_empty() {
+        say(markdown(v, o.only, o.max_code)?)
+        return 0
+    }
+    save(o.page, html(v)?)?
+    say(o.page)
+    0
+}

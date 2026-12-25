@@ -1,4 +1,4 @@
-// The one headless Viz for the process: viz.js loaded once with the same stubs as scripts/viz.py CHECK_JS.
+// The one headless Viz for the process: viz.js loaded once with the same stubs as scripts/parse.cjs.
 // main.ts and any chart that needs layout (sankey) share it, so viz.js never loads twice.
 import { resolve } from "node:path";
 import type { Doc, VSection } from "./graph";

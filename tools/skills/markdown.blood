@@ -1,0 +1,318 @@
+/// Local Markdown links: which files a document points at, and which links are malformed.
+namespace skills_tool
+
+pub struct Link {
+    pub target: str
+    /// Absolute path as written, then with symlinks resolved.
+    pub lexical: str
+    pub resolved: str
+}
+
+pub struct Links {
+    pub links: Vec<Link> = []
+    pub issues: Vec<str> = []
+}
+
+struct BadLink { why: str }
+
+struct MdLine {
+    n: u64
+    text: str
+}
+
+/// A fence marker's character at the start of a line, after spaces.
+fn fence_of(line: str) -> Option<str> {
+    let t = line.trim_start()
+    if t.starts_with("```") { .Some("`") } else if t.starts_with("~~~") { .Some("~") } else { .None }
+}
+
+/// Drops `` `code` `` spans.
+fn strip_code(line: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < line.len() {
+        if line.byte(i) == '`' {
+            let open = i
+            while open < line.len() && line.byte(open) == '`' { open += 1 }
+            let end = open
+            while end < line.len() && line.byte(end) != '`' { end += 1 }
+            if end < line.len() {
+                while end < line.len() && line.byte(end) == '`' { end += 1 }
+                i = end
+                continue
+            }
+            // Only backticks to the end: two or more still read as an empty span.
+            if open == line.len() && open - i > 1 { return out }
+            out.push(line[i..line.len()])
+            return out
+        }
+        let next = i
+        while next < line.len() && line.byte(next) != '`' { next += 1 }
+        out.push(line[i..next])
+        i = next
+    }
+    out
+}
+
+/// Lines outside fenced blocks, with inline code removed.
+fn visible_lines(text: str) -> Vec<MdLine> {
+    let out: Vec<MdLine> = []
+    let fence = ""
+    let n: u64 = 0
+    for raw in text.lines() {
+        n += 1
+        if fence_of(raw) is .Some(mark) {
+            if fence == "" { fence = mark.clone() } else if fence == mark { fence = "" }
+            continue
+        }
+        if fence == "" { out.push(MdLine { n, text: strip_code(raw) }) }
+    }
+    out
+}
+
+fn is_blank(b: u8) -> bool { b == ' ' || (b >= 9 && b <= 13) }
+
+fn escaped(s: str, at: u64) -> bool {
+    let i = at
+    while i > 0 && s.byte(i - 1) == '\\' { i -= 1 }
+    (at - i) % 2 == 1
+}
+
+fn find_plain(s: str, c: u8, from: u64) -> Option<u64> {
+    for i in from..s.len() {
+        if s.byte(i) == c && !escaped(s, i) { return .Some(i) }
+    }
+    .None
+}
+
+fn skip_blank(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() && is_blank(s.byte(i)) { i += 1 }
+    i
+}
+
+/// The end of a link title that starts at `start`.
+fn title_end(s: str, start: u64) -> Option<u64> {
+    if start >= s.len() { return .None }
+    let open = s.byte(start)
+    if open == '"' || open == '\'' {
+        let .Some(end) = find_plain(s, open, start + 1) else { return .None }
+        return .Some(end + 1)
+    }
+    if open != '(' { return .None }
+    let depth: u64 = 1
+    for i in start + 1..s.len() {
+        if escaped(s, i) { continue }
+        if s.byte(i) == '(' { depth += 1 }
+        if s.byte(i) == ')' {
+            depth -= 1
+            if depth == 0 { return .Some(i + 1) }
+        }
+    }
+    .None
+}
+
+/// Reads a destination and optional title. An inline link ends at its `)`; a definition at the line's end.
+fn destination(s: str, start: u64, inline: bool) -> (str, u64) fails { BadLink } {
+    let i = skip_blank(s, start)
+    if i >= s.len() { fail BadLink { why: "link destination is missing" } }
+    let target = ""
+    if s.byte(i) == '<' {
+        let .Some(end) = find_plain(s, '>', i + 1) else { fail BadLink { why: "angle-bracket link destination is not closed" } }
+        target = s[i + 1..end].clone()
+        i = end + 1
+    } else {
+        let from = i
+        let depth: u64 = 0
+        while i < s.len() {
+            let c = s.byte(i)
+            if c == '\\' && i + 1 < s.len() {
+                i += 2
+                continue
+            }
+            if c == '(' { depth += 1 } else if c == ')' {
+                if depth == 0 { break }
+                depth -= 1
+            } else if is_blank(c) && depth == 0 { break }
+            i += 1
+        }
+        if depth > 0 { fail BadLink { why: "link destination has unbalanced parentheses" } }
+        if i == from { fail BadLink { why: "link destination is empty" } }
+        target = s[from..i].clone()
+    }
+    i = skip_blank(s, i)
+    let closed = if inline { i < s.len() && s.byte(i) == ')' } else { i == s.len() }
+    if !closed {
+        let .Some(end) = title_end(s, i) else { fail BadLink { why: "unsupported link suffix; use a title or angle brackets for spaces" } }
+        i = skip_blank(s, end)
+        if inline && (i >= s.len() || s.byte(i) != ')') { fail BadLink { why: "link is missing its closing parenthesis" } }
+        if !inline && i != s.len() { fail BadLink { why: "unexpected text after link title" } }
+    }
+    (target, if inline { i + 1 } else { i })
+}
+
+/// `[label]: target` at the start of a line.
+fn definition_of(line: str) -> Option<(str, str)> {
+    let at = skip_blank(line, 0)
+    if at > 3 || at >= line.len() || line.byte(at) != '[' { return .None }
+    let .Some(end) = std.text.find_sub_in(line, at + 1, line.len(), "]") else { return .None }
+    if end == at + 1 || !std.text.matches_at(line, end, "]:") { return .None }
+    .Some((line[at + 1..end].clone(), line[end + 2..line.len()].trim_start().clone()))
+}
+
+fn label_key(label: str) -> str {
+    let words: Vec<str> = [w.clone() for w in std.text.split_whitespace(label)]
+    std.text.lower(joined(words, " "))
+}
+
+/// Undoes `%20` escapes.
+fn unquote(s: str) -> str {
+    if !s.contains("%") { return s.clone() }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '%' && i + 2 < s.len() {
+            if hex(s.byte(i + 1)) is .Some(a) {
+                if hex(s.byte(i + 2)) is .Some(b) {
+                    out.push(a * 16 + b)
+                    i += 3
+                    continue
+                }
+            }
+        }
+        out.push(s.byte(i))
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+fn hex(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10) }
+    .None
+}
+
+/// `mailto:`, `https:` and the like at the start of a target.
+fn has_scheme(t: str) -> bool {
+    let i: u64 = 0
+    while i < t.len() {
+        let c = t.byte(i)
+        if c == ':' { return i > 0 }
+        if !(std.text.is_ascii_alnum(c) || c == '+' || c == '-' || c == '.') { return false }
+        i += 1
+    }
+    false
+}
+
+/// The file a target points at from `dir`; none for a web link, an anchor or an absolute path.
+fn local_target(dir: str, raw: str) -> Option<Link> needs { std.sys.Fs } {
+    let t = raw.trim()
+    if t == "" || t.starts_with("#") || t.starts_with("/") || has_scheme(t) { return .None }
+    let path = unquote(before(before(t, "#"), "?"))
+    if path == "" { return .None }
+    let lexical = std.path.normalize("$dir/$path")
+    .Some(Link { target: t.clone(), lexical: lexical.clone(), resolved: real(lexical) })
+}
+
+/// `path` with symlinks resolved where it exists.
+pub fn real(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => path.clone() }
+}
+
+/// Reads the links of the document at `path`.
+pub fn links_of(path: str) -> Links needs { std.sys.Fs } fails { Stop } {
+    let source = real(path)
+    let dir = dir_of(source)
+    let lines = visible_lines(read(source)?)
+    let found = Links {}
+    let known: Map<str, str> = Map.new()
+    let defined: Set<u64> = Set.new()
+    for line in lines {
+        let .Some(d) = definition_of(line.text) else { continue }
+        defined.insert(line.n)
+        try {
+            let (target, _) = destination(d.1, 0, false)?
+            known.insert(label_key(d.0), target)
+        } catch { BadLink { why } => found.issues.push("line ${line.n}: invalid reference definition: $why") }
+    }
+    for line in lines {
+        if defined.contains(line.n) { continue }
+        found.line(line, known, dir)
+    }
+    found
+}
+
+fn Links.line(mut f: Links, line: MdLine, known: Map<str, str>, dir: str) needs { std.sys.Fs } {
+    let s = line.text
+    let at: u64 = 0
+    while std.text.find_sub_in(s, at, s.len(), "[") is .Some(open) {
+        at = open + 1
+        if open > 0 && s.byte(open - 1) == '!' { continue }
+        let .Some(close) = find_plain(s, ']', open + 1) else { continue }
+        let label = s[open + 1..close].clone()
+        let after = close + 1
+        if after < s.len() && s.byte(after) == '(' {
+            at = after + 1
+            try {
+                let (target, end) = destination(s, after + 1, true)?
+                if local_target(dir, target) is .Some(link) { f.links.push(link.clone()) }
+                at = end
+            } catch { BadLink { why } => f.issues.push("line ${line.n}: invalid inline link: $why") }
+            continue
+        }
+        let name = label
+        let end = after
+        if after < s.len() && s.byte(after) == '[' {
+            let .Some(stop_at) = find_plain(s, ']', after + 1) else {
+                f.issues.push("line ${line.n}: unresolved Markdown reference link")
+                at = after + 1
+                continue
+            }
+            if stop_at > after + 1 { name = s[after + 1..stop_at].clone() }
+            end = stop_at + 1
+        }
+        if known.lookup(label_key(name)) is .Some(target) {
+            if local_target(dir, target) is .Some(link) { f.links.push(link.clone()) }
+        } else if end != after {
+            f.issues.push("line ${line.n}: unresolved Markdown reference link [$name]")
+        }
+        at = end
+    }
+}
+
+/// Raw targets of `](target)` in one line, with no spaces or `)` inside.
+pub fn raw_targets(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while std.text.find_sub_in(line, at, line.len(), "](") is .Some(open) {
+        let end = open + 2
+        while end < line.len() && line.byte(end) != ')' && !is_blank(line.byte(end)) { end += 1 }
+        at = open + 2
+        if end < line.len() && line.byte(end) == ')' && end > open + 2 {
+            out.push(line[open + 2..end].clone())
+            at = end + 1
+        }
+    }
+    out
+}
+
+/// Files linked inside one `## heading` section.
+pub fn section_files(path: str, heading: str, bullets: bool) -> Vec<str> needs { std.sys.Fs } fails { Stop } {
+    if !is_file(path) { return [] }
+    let source = real(path)
+    let dir = dir_of(source)
+    let out: Vec<str> = []
+    let inside = false
+    for line in visible_lines(read(source)?) {
+        if line.text.starts_with("## ") {
+            inside = line.text[3..line.text.len()].trim() == heading
+            continue
+        }
+        if !inside || (bullets && !line.text.trim_start().starts_with("- ")) { continue }
+        for raw in raw_targets(line.text) {
+            if local_target(dir, raw) is .Some(link) { out.push(link.resolved.clone()) }
+        }
+    }
+    out
+}

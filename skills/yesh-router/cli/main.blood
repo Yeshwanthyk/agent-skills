@@ -1,0 +1,87 @@
+/// Session helpers for the powerball mode: the per-turn reminder hook and the status line.
+namespace powerball_cli
+
+pub const USAGE: str = r#"usage: powerball turn                      Claude UserPromptSubmit hook: reads the event on stdin, prints the reminder
+       powerball status TRANSCRIPT.jsonl   one short line of what the session read; caches its place in the file
+       powerball report TRANSCRIPT.jsonl [--json]
+                                           skills, playbooks, principles and references read, next to what replies claimed
+
+TRANSCRIPT is a Claude Code or pi session. Reads made inside pi codemode scripts leave no record, so they are not counted."#
+
+const REMINDER: str = r#"{"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": "powerball: Match new asks to Triggers. Continue work already in scope."}}"#
+
+/// Whether a prompt is the user's own words, not a host message.
+pub fn typed(prompt: str) -> bool {
+    let p = prompt.trim_start()
+    !(p == "" || p.starts_with("<task-notification") || p.starts_with("This session is being continued") || p.starts_with("<command-"))
+}
+
+fn prompt_of(event: [u8]) -> Option<str> {
+    try { .Some(std.json.Cursor.new(event).str_or("prompt", "")?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// The reminder for one hook event; nothing when the event is not a typed prompt.
+pub fn reminder(event: [u8]) -> str {
+    let .Some(prompt) = prompt_of(event) else { return "" }
+    if typed(prompt) { "$REMINDER\n" } else { "" }
+}
+
+fn status(path: str) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let home = std.sys.Env.var("HOME") ?? "."
+    let full = std.path.normalize(if path.starts_with("/") { path.clone() } else { "${std.sys.Env.var("PWD") ?? "."}/$path" })
+    let sum: Vec<u8> = [b for b in std.crypto.sha1(std.bytes.of_str(full))]
+    let hex = std.text.to_hex(sum)
+    let dir = "$home/.cache/powerball"
+    let cache = "$dir/${hex[0..16]}.json"
+    let saved = load(cache)
+    if saved.offset > std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?.len { saved = Saved {} }
+    let before = saved.offset
+    saved.follow(path)?
+    if saved.offset != before {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic(cache, std.bytes.of_str(std.json.encode(saved)))?
+    }
+    "${status_line(saved.state)}\n"
+}
+
+fn load(cache: str) -> Saved needs { std.sys.Fs } {
+    try { std.json.decode<Saved>(std.sys.Fs.read_text(cache)?)? } catch {
+        std.sys.IoError { .. } => Saved {}
+        std.Malformed { .. } => Saved {}
+        std.json.Bad { .. } => Saved {}
+    }
+}
+
+fn answer(a: [str]) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if a.len() == 1 && a[0] == "turn" { return .Some(reminder(std.sys.Stdio.read_all_bytes(1 << 26)?)) }
+    if a.len() == 2 && a[0] == "status" {
+        return .Some(if std.sys.Fs.exists(a[1])? { status(a[1])? } else { "" })
+    }
+    if a[0] == "report" && (a.len() == 2 || (a.len() == 3 && a[2] == "--json")) {
+        let s = Saved {}
+        s.follow(a[1])?
+        return .Some(if a.len() == 3 { "${std.json.encode_pretty(report(s.state))}\n" } else { report_text(s.state) })
+    }
+    .None
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let a = std.os.args()
+        let help = a.contains("--help") || a.contains("-h")
+        try {
+            let out: Option<str> = if help { .Some("$USAGE\n") } else if a.is_empty() { .None } else { answer(a)? }
+            let .Some(text) = out else {
+                std.sys.Stdio.eprintln(USAGE)
+                return 2
+            }
+            std.sys.Stdio.write_out(std.bytes.of_str(text))?
+            0
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("powerball: cannot read ${a[a.len() - 1]}")
+                1
+            }
+        }
+    }
+}

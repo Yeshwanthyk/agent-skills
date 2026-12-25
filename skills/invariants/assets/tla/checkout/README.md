@@ -1,6 +1,6 @@
 # Checkout after a lost response
 
-Run `python3 test_checkout.py` here. The script calls the skill's current `tla_chart.py run`. A missing checker, an unchecked rule, or a different rule failing is a failed test. Scratch copies introduce one defect at a time; the checked-in model has none.
+Run `blood test` in [`cli/`](../../../cli); [its checkout tests](../../../cli/cli_tests.blood) call `tla-chart run` on this model. A missing checker, an unchecked rule, or a different rule failing is a failed test. Scratch copies introduce one defect at a time; the checked-in model has none.
 
 A tab sends an order; the provider commits before its reply can arrive or disappear. Retry submits the same order. Reload forgets the reply and reads the order's durable status. Tabs may share an order or place different ones. The provider makes the check and charge atomic per order; it does not deduplicate globally. `charges` counts effects, not requests.
 

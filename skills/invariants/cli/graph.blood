@@ -1,0 +1,673 @@
+/// The model's full state graph, seen as actors moving on the chart. States are kept as value numbers, not text:
+/// one everystate dump can hold hundreds of thousands of them.
+namespace tla_chart
+
+const NONE: u32 = 4294967295
+const ROOT: u32 = 4294967294
+const ROOM: u64 = 1u64 << 23
+
+/// A text's fingerprint. A model can have tens of thousands of long values, so only this is kept to know one again.
+fn print_of(text: [u8]) -> (u64, u64) { (std.hash.wyhash(text, 1), std.hash.wyhash(text, 2)) }
+
+/// Numbers for one variable's distinct values. `raw` knows the dump's own spelling, `same` the canonical one.
+struct Values { raw: Map<(u64, u64), u32> = Map.new(), same: Map<(u64, u64), u32> = Map.new() }
+
+/// The number of variable `var_`'s value; a new one is recorded in `places` or `texts`.
+fn number_of(mut g: Graph, var_: u64, raw: [u8]) -> u32 {
+    let mark = print_of(raw)
+    if g.values[var_].raw.lookup(mark) is .Some(id) { return id }
+    let plain = unescape(std.text.from_utf8_lossy(raw))
+    let v = parse_value(plain)
+    let key = print_of(std.bytes.of_str(canon(v)))
+    let known = g.values[var_].same.lookup(key)
+    let id = known ?? g.values[var_].same.len().to_u32()
+    g.values[var_].raw.insert(mark, id)
+    if known is .Some(_) { return id }
+    g.values[var_].same.insert(key, id)
+    if g.whole { g.texts[var_].push(plain) } else if var_ == g.chart {
+        for p in places(v) { g.placed.push(Spot { value: id, actor: intern(mut g.actors, p.actor), node: intern(mut g.spots, p.node) }) }
+    }
+    id
+}
+
+fn unescape(text: str) -> str {
+    if !text.contains("\\") { return text.clone() }
+    let out: Vec<u8> = []
+    let bytes = std.bytes.of_str(text)
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == '\\' && i + 1 < bytes.len() {
+            i += 1
+            b = if bytes[i] == 'n' { ' ' } else { bytes[i] }
+        }
+        out.push(b)
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The edges leaving one state: `edges[at..end]`.
+@derive(Copy)
+struct Span { at: u32 = 0, end: u32 = 0 }
+
+/// Where one value of the chart variable puts one actor.
+@derive(Copy)
+struct Spot { value: u32, actor: u32, node: u32 }
+
+struct Graph {
+    names: Vec<str> = [],
+    values: Vec<Values> = [],
+    /// `names.len()` value numbers per state.
+    cells: Vec<u32> = [],
+    init: Vec<u32> = [],
+    /// Where each edge leads, and which of `acts` it is. Millions of edges fit, so each takes six bytes.
+    edges: Vec<u32> = [],
+    act: Vec<u16> = [],
+    acts: Vec<str> = [],
+    /// By state.
+    leave: Vec<Span> = [],
+    actors: Vec<str> = [],
+    spots: Vec<str> = [],
+    /// `spot[value * actors + actor]`: where that value of the chart variable puts the actor.
+    spot: Vec<u32> = [],
+    placed: Vec<Spot> = [],
+    /// Which variable is the chart's; `names.len()` when none is.
+    chart: u64 = 0,
+    /// Keeps each distinct value's text in `texts`, by variable, instead of its places.
+    whole: bool = false,
+    texts: Vec<Vec<str>> = [],
+    size: u64 = 0,
+}
+
+fn intern(mut list: Vec<str>, x: str) -> u32 {
+    let i: u64 = 0
+    while i < list.len() {
+        if list[i] == x { return i.to_u32() }
+        i += 1
+    }
+    list.push(x.clone())
+    i.to_u32()
+}
+
+/// End of the label that starts at `from`: the first quote that is not escaped.
+fn label_end(line: [u8], from: u64) -> u64 {
+    let i = from
+    while i < line.len() && line[i] != '"' { i += if line[i] == '\\' { 2 } else { 1 } }
+    if i > line.len() { line.len() } else { i }
+}
+
+/// When a `name = ` starts at `at`, with or without `/\\ ` before it: the name's range and where the value starts.
+fn binds(line: [u8], at: u64, end: u64) -> Option<(u64, u64, u64)> {
+    let i = at
+    if i + 4 < end && line[i] == '/' && line[i + 1] == '\\' && line[i + 2] == '\\' && line[i + 3] == ' ' { i += 4 }
+    let from = i
+    while i < end && is_word(line[i]) { i += 1 }
+    if i == from || i + 3 > end || line[i] != ' ' || line[i + 1] != '=' || line[i + 2] != ' ' { return .None }
+    .Some((from, i, i + 3))
+}
+
+/// Where the text after the next `\n` escape starts, or `end`.
+fn next_row(line: [u8], from: u64, end: u64) -> u64 {
+    let i = from
+    while i < end {
+        if line[i] == '\\' {
+            if i + 1 < end && line[i + 1] == 'n' { return i + 2 }
+            i += 2
+        } else { i += 1 }
+    }
+    end
+}
+
+/// One `name = value` of a label, as ranges of the line.
+@derive(Copy)
+struct Bound { name: u64, name_end: u64, value: u64, value_end: u64 }
+
+/// The variable at `pos`, which moves on to the next one.
+fn next_bound(line: [u8], mut pos: u64, end: u64) -> Option<Bound> {
+    if pos >= end { return .None }
+    let b = binds(line, pos, end) ?? return .None
+    let next = next_row(line, b.2, end)
+    while next < end && binds(line, next, end) is .None { next = next_row(line, next, end) }
+    // Each value ends with an escaped newline; the last one's may be missing.
+    let tail_ = next < end || (line[end - 2] == '\\' && line[end - 1] == 'n')
+    pos = next
+    .Some(Bound { name: b.0, name_end: b.1, value: b.2, value_end: if tail_ { next - 2 } else { end } })
+}
+
+/// The first state names the variables.
+fn read_names(mut g: Graph, line: [u8], at: u64, end: u64, chart: str) {
+    let pos = at
+    while next_bound(line, mut pos, end) is .Some(b) {
+        g.names.push(std.text.from_utf8_lossy(line[b.name..b.name_end]))
+        g.values.push(Values {})
+        g.texts.push([])
+        g.cells.push(NONE)
+    }
+    let name = chart_var(g.names, chart)
+    while g.chart < g.names.len() && g.names[g.chart] != name { g.chart += 1 }
+}
+
+/// Writes one state's value numbers at `row`.
+fn read_label(mut g: Graph, line: [u8], at: u64, end: u64, row: u64) {
+    let pos = at
+    for i in 0..g.names.len() {
+        let b = next_bound(line, mut pos, end) ?? return
+        g.cells[row + i] = number_of(mut g, i, line[b.value..b.value_end])
+    }
+}
+
+fn int_at(line: [u8], mut at: u64) -> Option<i64> {
+    let neg = at < line.len() && line[at] == '-'
+    if neg { at += 1 }
+    let from = at
+    let n: i64 = 0
+    while at < line.len() && is_digit(line[at]) {
+        n = n.wrapping_mul(10).wrapping_add((line[at] - '0').to_i64())
+        at += 1
+    }
+    if at == from { return .None }
+    .Some(if neg { n.wrapping_neg() } else { n })
+}
+
+/// Numbers the checker's states in order of appearance. `slots` holds only numbers, so it takes a third of a Map.
+struct Ids { seen: Vec<i64>, slots: Vec<u32> }
+
+/// Where `id` is in `slots`, or the free slot where it belongs.
+fn slot_of(ids: Ids, id: i64) -> u64 {
+    let last = ids.slots.len() - 1
+    let i = std.hash.mix64(id.cast_unsigned()) & last
+    while ids.slots[i] != NONE && ids.seen[ids.slots[i].to_u64()] != id { i = (i + 1) & last }
+    i
+}
+
+fn state_at(mut g: Graph, mut ids: Ids, id: i64) -> u32 {
+    let at = slot_of(ids, id)
+    if ids.slots[at] != NONE { return ids.slots[at] }
+    let s = ids.seen.len().to_u32()
+    ids.seen.push(id)
+    ids.slots[at] = s
+    if ids.seen.len() * 4 > ids.slots.len() * 3 {
+        let size = ids.slots.len() * 2
+        ids.slots = []
+        ids.slots = [NONE for _ in 0..size]
+        for n in 0..ids.seen.len() {
+            let free = slot_of(ids, ids.seen[n])
+            ids.slots[free] = n.to_u32()
+        }
+    }
+    for _ in 0..g.names.len() { g.cells.push(NONE) }
+    g.leave.push(Span {})
+    s
+}
+
+/// Adds an edge next to the others that leave its state.
+fn add_edge(mut g: Graph, from: u32, to: u32, act: u16) {
+    let s = g.leave[from.to_u64()]
+    let n = g.edges.len().to_u32()
+    if s.end != n {
+        // The checker writes them together; a state it returns to has its edges moved to the end.
+        for i in s.at..s.end {
+            g.edges.push(g.edges[i.to_u64()])
+            g.act.push(g.act[i.to_u64()])
+        }
+        s.at = n
+    }
+    g.edges.push(to)
+    g.act.push(act)
+    g.leave[from.to_u64()] = Span { at: s.at, end: g.edges.len().to_u32() }
+}
+
+fn read_line(mut g: Graph, mut ids: Ids, line: [u8], chart: str, limit: u64) {
+    let at: u64 = 0
+    let .Some(id) = int_at(line, mut at) else { return }
+    let rest = line[at..line.len()]
+    if rest.starts_with(std.bytes.of_str(" -> ")) {
+        at += 4
+        let .Some(to) = int_at(line, mut at) else { return }
+        let act = ""
+        let open = std.bytes.of_str(" [label=\"")
+        if line[at..line.len()].starts_with(open) {
+            let from = at + open.len()
+            act = unescape(std.text.from_utf8_lossy(line[from..label_end(line, from)]))
+        }
+        let a = intern(mut g.acts, if act.is_empty() { "?" } else { act })
+        if g.size <= limit {
+            let s = state_at(mut g, mut ids, id)
+            let t = state_at(mut g, mut ids, to)
+            add_edge(mut g, s, t, a.to_u16())
+        }
+        return
+    }
+    if !rest.starts_with(std.bytes.of_str(" [label=\"")) { return }
+    if g.size <= limit {
+        let s = state_at(mut g, mut ids, id)
+        let from = at + 9
+        let end = label_end(line, from)
+        if g.size == 0 { read_names(mut g, line, from, end, chart) }
+        read_label(mut g, line, from, end, s.to_u64() * g.names.len())
+        if std.bytes.find_byte(line, end, line.len(), 'f') < line.len() { g.init.push(s) }
+    }
+    g.size += 1
+}
+
+/// Streams the dump. Past `limit` states it only counts.
+fn read_dot(path: str, chart: str, limit: u64) -> Graph needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Room for large graphs, so nothing is copied to grow; memory that is not written to costs nothing.
+    let g = Graph { whole: chart.is_empty(), cells: Vec.with_capacity(ROOM), edges: Vec.with_capacity(ROOM), act: Vec.with_capacity(ROOM), leave: Vec.with_capacity(ROOM) }
+    let ids = Ids { seen: Vec.with_capacity(ROOM), slots: [NONE for _ in 0..1024] }
+    let r = std.io.FdLineReader.new(std.sys.Fs.open(path, .Read)?, path, std.io.Options.bounded(1 << 28))
+    let done: Option<bool> = try read_all(mut g, mut ids, mut r, chart, limit)
+    r.close_quiet()
+    if done is .None { fail std.sys.io_of(5, path) }
+    g
+}
+
+fn read_all(mut g: Graph, mut ids: Ids, mut r: std.io.FdLineReader, chart: str, limit: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.io.TooLong } {
+    while r.next_line_bytes()? is .Some(line) { read_line(mut g, mut ids, line, chart, limit) }
+    true
+}
+
+/// Lays out where each value puts each actor.
+fn index(mut g: Graph) {
+    if g.chart == g.names.len() { return }
+    let width = g.actors.len()
+    g.spot = [NONE for _ in 0..g.values[g.chart].same.len() * width]
+    for p in g.placed { g.spot[p.value.to_u64() * width + p.actor.to_u64()] = p.node }
+    g.placed = []
+}
+
+fn chart_value(g: Graph, state: u32) -> u64 { g.cells[state.to_u64() * g.names.len() + g.chart].to_u64() }
+
+fn spot_of(g: Graph, state: u32, actor: u64) -> u32 {
+    if g.actors.is_empty() { return NONE }
+    g.spot[chart_value(g, state) * g.actors.len() + actor]
+}
+
+/// A walk to look for: `want` in order by `actor`, then `goal` (one flag per state) when given.
+struct Walk { actor: u64, want: Vec<u32>, goal: Option<Vec<bool>> }
+
+/// The longest prefix of `want` that ends the walk so far, after `p` matched nodes and then `v`.
+fn advance(want: [u32], p: u64, v: u32) -> u64 {
+    let n = if p + 1 < want.len() { p + 1 } else { want.len() }
+    while n > 0 {
+        let same = want[n - 1] == v
+        for i in 0..n - 1 { if want[p + 1 - n + i] != want[i] { same = false } }
+        if same { return n }
+        n -= 1
+    }
+    0
+}
+
+/// Shortest behavior, by breadth-first search over (state, nodes matched). With `end`, any state that has an actor
+/// on `end` (or meets the goal) will do and `want` is ignored.
+fn search(g: Graph, w: Walk, end: u32) -> Vec<u32> {
+    let k = w.want.len()
+    let wide = k + 1
+    let prev: Vec<u32> = [NONE for _ in 0..g.size * wide]
+    let queue: Vec<u32> = Vec.with_capacity(prev.len())
+    for s in g.init {
+        let p = if k == 0 { 0 } else { advance(w.want, 0, spot_of(g, s, w.actor)) }
+        let at = s.to_u64() * wide + p
+        if prev[at] == NONE {
+            prev[at] = ROOT
+            queue.push(at.to_u32())
+        }
+    }
+    let head: u64 = 0
+    while head < queue.len() {
+        let cur = queue[head]
+        head += 1
+        let s = (cur.to_u64() / wide).to_u32()
+        let p = cur.to_u64() % wide
+        let here = if w.goal is .Some(flags) { flags[s.to_u64()] } else if end == NONE { true } else { on(g, s, end) is .Some(_) }
+        if p == k && here {
+            let path: Vec<u32> = []
+            let x = cur
+            while x != ROOT {
+                path.push((x.to_u64() / wide).to_u32())
+                x = prev[x.to_u64()]
+            }
+            path.reverse()
+            return path
+        }
+        let out = g.leave[s.to_u64()]
+        for i in out.at..out.end {
+            let t = g.edges[i.to_u64()]
+            if t == s { continue }
+            let q = p
+            if k > 0 && !(p == k && w.goal is .Some(_)) {
+                let v = spot_of(g, t, w.actor)
+                if v != spot_of(g, s, w.actor) { q = advance(w.want, p, v) }
+            }
+            let at = t.to_u64() * wide + q
+            if prev[at] == NONE {
+                prev[at] = cur
+                queue.push(at.to_u32())
+            }
+        }
+    }
+    []
+}
+
+/// The first actor on this node.
+fn on(g: Graph, state: u32, node: u32) -> Option<u64> {
+    for a in 0..g.actors.len() { if spot_of(g, state, a) == node { return .Some(a) } }
+    .None
+}
+
+fn route(g: Graph, path: [u32], actor: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let last = NONE
+    for s in path {
+        let v = spot_of(g, s, actor)
+        if v != NONE && v != last { out.push(g.spots[v.to_u64()].clone()) }
+        if v != NONE { last = v }
+    }
+    out
+}
+
+@derive(std.Eq, Copy)
+pub enum Reach { Works, Elsewhere, Never }
+
+/// How a drawn story goes in the model. `path` is the way the model took, when not the drawn one.
+pub struct Told { pub name: str, pub reach: Reach, pub path: Vec<str> = [] }
+
+fn judge(g: Graph, marks: Map<str, Vec<bool>>, stories: [Story], nodes: [Node]) -> Vec<Told> {
+    let out: Vec<Told> = []
+    for st in stories {
+        let last = st.ids.len() - 1
+        let .Some(n) = node_named(nodes, st.ids[last]) else { continue }
+        if !nodes[n].fails.is_empty() { continue }
+        let goal = marks.lookup(st.ids[last])
+        // A node the model never visits gets a number no state has.
+        let nums: Vec<u32> = []
+        for id in st.ids {
+            let i: u64 = 0
+            while i < g.spots.len() && g.spots[i] != id { i += 1 }
+            nums.push(if i < g.spots.len() { i.to_u32() } else { ROOT })
+        }
+        let want = if goal is .Some(_) { nums[0..last].to_vec() } else { nums.clone() }
+        let best: Vec<u32> = []
+        let order: Vec<(str, u64)> = [(g.actors[a].clone(), a) for a in 0..g.actors.len()]
+        order.sort()
+        for a in order {
+            let starts = false
+            for s in g.init { if spot_of(g, s, a.1) != NONE { starts = true } }
+            if !starts { continue }
+            let path = search(g, Walk { actor: a.1, want: want.clone(), goal: goal.clone() }, NONE)
+            if !path.is_empty() && (best.is_empty() || path.len() < best.len()) { best = path }
+        }
+        if !best.is_empty() {
+            out.push(Told { name: st.name.clone(), reach: .Works })
+            continue
+        }
+        let any = search(g, Walk { actor: 0, want: [], goal: goal.clone() }, nums[last])
+        if any.is_empty() {
+            out.push(Told { name: st.name.clone(), reach: .Never })
+            continue
+        }
+        let end = any[any.len() - 1]
+        let actor = on(g, end, nums[last])
+        if actor is .None && any.len() > 1 {
+            for a in 0..g.actors.len() { if actor is .None && spot_of(g, any[any.len() - 2], a) != spot_of(g, end, a) { actor = .Some(a) } }
+        }
+        out.push(Told { name: st.name.clone(), reach: .Elsewhere, path: route(g, any, actor ?? 0) })
+    }
+    out
+}
+
+/// One step of the model as the chart sees it. `from` is "None" when the actor was nowhere before.
+pub struct Hop { pub from: str, pub to: str, pub acts: Vec<str> }
+
+fn hops(g: Graph) -> Vec<Hop> {
+    if g.actors.is_empty() { return [] }
+    let moves: Set<(u64, u64, u16)> = Set.new()
+    for s in 0..g.leave.len() {
+        let a = chart_value(g, s.to_u32())
+        for i in g.leave[s].at.to_u64()..g.leave[s].end.to_u64() {
+            let b = chart_value(g, g.edges[i])
+            if a != b { moves.insert((a, b, g.act[i])) }
+        }
+    }
+    let width = g.actors.len()
+    let steps: Set<(u32, u32, u16)> = Set.new()
+    for m in moves.items() {
+        for a in 0..width {
+            let s = g.spot[m.0 * width + a]
+            let t = g.spot[m.1 * width + a]
+            if t != NONE && s != t { steps.insert((s, t, m.2)) }
+        }
+    }
+    let rows: Vec<(str, str, str)> = [(if s.0 == NONE { "None" } else { g.spots[s.0.to_u64()].clone() }, g.spots[s.1.to_u64()].clone(), g.acts[s.2.to_u64()].clone()) for s in steps.items()]
+    rows.sort()
+    let out: Vec<Hop> = []
+    for r in rows {
+        let n = out.len()
+        if n > 0 && out[n - 1].from == r.0 && out[n - 1].to == r.1 { out[n - 1].acts.push(r.2.clone()) }
+        else { out.push(Hop { from: r.0.clone(), to: r.1.clone(), acts: [r.2.clone()] }) }
+    }
+    out
+}
+
+/// What the chart is compared with, for one config.
+pub struct Seen {
+    pub told: Vec<Told> = [],
+    /// Why there is no graph; then only `told` is filled, from witness runs.
+    pub skipped: str = "",
+    pub hops: Vec<Hop> = [],
+    pub reached: Vec<str> = [],
+    pub starts: Vec<str> = [],
+}
+
+fn module_of(spec: str) -> str { (cut_last(base(spec), ".") ?? (base(spec), "")).0.clone() }
+
+/// Runs the model with an extra module that adds one invariant.
+fn check_module(j: Job, dir: str, sections: [Section], mod_: Module, out: str) -> Ended needs { std.sys.Fs, std.sys.Process } fails { Stop } {
+    let name = "${mod_.name}_${module_of(j.spec)}"
+    save("$dir/$name.tla", "---- MODULE $name ----\nEXTENDS ${module_of(j.spec)}${mod_.also}\n${mod_.rule} == ${mod_.body}\n====\n")?
+    save("$dir/$name.cfg", cfg_text(sections, Named { invs: [mod_.rule.clone()], deadlock: false }))?
+    let cmd = std.sys.command(j.es)
+    cmd.args = ["java", "-DTLA-Library=${folder(j.spec)}", "tlc2.TLC", "-config", "$dir/$name.cfg", "$name.tla"]
+    cmd.cwd = dir.clone()
+    cmd.timeout_ns = j.timeout * 1000000000
+    if !out.is_empty() { cmd.stdout = .File { path: out.clone() } }
+    ended(start(cmd)?)
+}
+
+struct Module { name: str, also: str = "", rule: str, body: str }
+
+const TAG: str = "chartmark"
+
+/// For each chart node with a `state:` predicate, the states where it holds: one run prints them.
+fn mark(j: Job, dir: str, mut g: Graph, nodes: [Node]) -> Map<str, Vec<bool>> needs { std.sys.Fs, std.sys.Process } fails { Stop } {
+    let marks: Map<str, Vec<bool>> = Map.new()
+    let body = ""
+    for n in nodes {
+        if n.state.is_empty() { continue }
+        marks.insert(n.id.clone(), [false for _ in 0..g.size])
+        body.push("\n  /\\ ((${n.state}) => PrintT(<<\"$TAG\", \"${n.id}\", ${std.text.join(g.names, ", ")}>>))")
+    }
+    if marks.is_empty() || g.size == 0 { return marks }
+    let sections = read_cfg(j.cfg)?
+    let out = "$dir/marks.txt"
+    let e = check_module(j, dir, sections, Module { name: "ChartMark", also: ", TLC", rule: "ChartMark", body }, out)?
+    if e.code != .Some(0) { stop("chart predicates failed to evaluate (${meaning(e.code)}):\n${tail("${read(out)?}${e.out}", 25)}")? }
+    let at: Map<u64, u32> = Map.new()
+    let width = g.names.len()
+    let row: Vec<u32> = [0 for _ in 0..width]
+    for s in 0..g.size {
+        for i in 0..width { row[i] = g.cells[s * width + i] }
+        at.insert(row_key(row), s.to_u32())
+    }
+    try {
+        let r = std.io.FdLineReader.new(std.sys.Fs.open(out, .Read)?, out, std.io.Options.bounded(1 << 28))
+        let done: Option<bool> = try read_marks(mut g, at, mut marks, mut r)
+        r.close_quiet()
+        if done is .None { fail std.sys.io_of(5, out) }
+    } catch {
+        std.sys.IoError { .. } => { fail Stop { msg: "$out: cannot read the checker's output" } }
+    }
+    marks
+}
+
+fn row_key(row: [u32]) -> u64 {
+    let h: u64 = 1469598103934665603
+    for x in row { h = std.hash.mix64(h ^ x.to_u64()) }
+    h
+}
+
+/// A printed state may span lines; it is complete once its brackets close.
+fn read_marks(mut g: Graph, at: Map<u64, u32>, mut marks: Map<str, Vec<bool>>, mut r: std.io.FdLineReader) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.io.TooLong } {
+    let text = ""
+    let rows: u64 = 0
+    while r.next_line()? is .Some(line) {
+        if text.is_empty() {
+            if !line.trim().starts_with("<<") || !line.contains("\"$TAG\"") { continue }
+            rows = 0
+        }
+        text.push(line)
+        text.push(" ")
+        rows += 1
+        if line.trim().ends_with(">>") {
+            if marked(mut g, text) is .Some(m) {
+                if at.lookup(m.1) is .Some(state) {
+                    if marks.index_of_str_opt(m.0) is .Some(i) { marks.with_value_mut(i, |mut flags| { flags[state.to_u64()] = true }) }
+                }
+                text = ""
+            }
+        }
+        if rows > 500 { text = "" }
+    }
+    true
+}
+
+/// The chart node and the state's key from one printed `<<tag, node, value, …>>`.
+fn marked(mut g: Graph, text: str) -> Option<(str, u64)> {
+    let s = Scan { text: text.clone() }
+    if !eat(mut s, "<<") || !eat(mut s, "\"$TAG\"") || !eat(mut s, ",") || !eat(mut s, "\"") { return .None }
+    let .Some(id) = quoted(mut s) else { return .None }
+    let row: Vec<u32> = []
+    for i in 0..g.names.len() {
+        if !eat(mut s, ",") { return .None }
+        skip(mut s)
+        let from = s.at
+        if !skip_value(mut s) { return .None }
+        row.push(plain_number(mut g.values[i], s.text[from..s.at]))
+    }
+    if !eat(mut s, ">>") { return .None }
+    .Some((key_text(id), row_key(row)))
+}
+
+/// Like `number_of`, for text that is not escaped.
+fn plain_number(mut v: Values, text: str) -> u32 {
+    let key = print_of(std.bytes.of_str("=$text"))
+    if v.raw.lookup(key) is .Some(id) { return id }
+    let id = v.same.lookup(print_of(std.bytes.of_str(canon(parse_value(text))))) ?? NONE
+    v.raw.insert(key, id)
+    id
+}
+
+/// Moves past one value without building it.
+fn skip_value(mut s: Scan) -> bool {
+    let bytes = std.bytes.of_str(s.text)
+    let depth: u64 = 0
+    while s.at < bytes.len() {
+        let b = bytes[s.at]
+        let two = s.at + 1 < bytes.len() && bytes[s.at + 1] == b
+        match b {
+            '"' => {
+                s.at += 1
+                while s.at < bytes.len() && bytes[s.at] != '"' { s.at += if bytes[s.at] == '\\' { 2 } else { 1 } }
+                if s.at >= bytes.len() { return false }
+            }
+            '[' | '(' | '{' => { depth += 1 }
+            ']' | ')' | '}' => {
+                if depth == 0 { return false }
+                depth -= 1
+            }
+            '<' => {
+                if two {
+                    depth += 1
+                    s.at += 1
+                }
+            }
+            '>' => {
+                if two {
+                    if depth == 0 { return true }
+                    depth -= 1
+                    s.at += 1
+                }
+            }
+            ',' => { if depth == 0 { return true } }
+            _ => {}
+        }
+        s.at += 1
+    }
+    false
+}
+
+/// The largest search `space_of` reported, as a number.
+fn states_in(space: str) -> u64 {
+    let .Some(p) = cut(space, " distinct") else { return 0 }
+    if leading(p.0.replace(",", "")) is .Some(n) { n.0 } else { 0 }
+}
+
+/// Compares one config's model with the chart, by its full state graph when that fits the limit.
+pub fn look(j: Job, dir: str, chart: Chart, space: str) -> Seen needs { std.sys.Fs, std.sys.Process } fails { Stop } {
+    let sections = read_cfg(j.cfg)?
+    let n = states_in(space)
+    if n > j.limit { return by_witness(j, dir, chart, sections, "$n states, over --graph-limit ${j.limit}")? }
+    let cfg = "$dir/graph.cfg"
+    save(cfg, cfg_text(sections, Named { deadlock: false }))?
+    let e = check(Check { es: j.es.clone(), spec: j.spec.clone(), cfg, timeout: j.timeout, extra: ["-dump", "dot,actionlabels", "$dir/graph"] })?
+    if e.code == .None { return by_witness(j, dir, chart, sections, "no result in time")? }
+    if e.code != .Some(0) || !exists("$dir/graph.dot") { return by_witness(j, dir, chart, sections, "${meaning(e.code)}: ${tail(e.out, 5)}")? }
+    let g = load("$dir/graph.dot", j.chart, j.limit)?
+    if g.size > j.limit { return by_witness(j, dir, chart, sections, "${g.size} states, over --graph-limit ${j.limit}")? }
+    index(mut g)
+    let marks = mark(j, dir, mut g, chart.nodes)?
+    let start_: Set<str> = Set.new()
+    for s in g.init { for a in 0..g.actors.len() { if spot_of(g, s, a) != NONE { start_.insert(g.spots[spot_of(g, s, a).to_u64()].clone()) } } }
+    let reached: Set<str> = Set.new()
+    for v in g.spot { if v != NONE { reached.insert(g.spots[v.to_u64()].clone()) } }
+    let out = Seen { told: judge(g, marks, chart.stories, chart.nodes), hops: hops(g), reached: reached.items(), starts: start_.items() }
+    out.reached.sort()
+    out.starts.sort()
+    out
+}
+
+/// Reads a state graph for one chart variable, or with every value's text when `chart` is empty.
+pub fn load(path: str, chart: str, limit: u64) -> Graph needs { std.sys.Fs } fails { Stop } {
+    try { read_dot(path, chart, limit)? } catch {
+        std.sys.IoError { .. } => { fail Stop { msg: "$path: cannot read the state graph" } }
+    }
+}
+
+/// Too many states for the graph: asks everystate for one witness per story instead.
+fn by_witness(j: Job, dir: str, chart: Chart, sections: [Section], why: str) -> Seen needs { std.sys.Fs, std.sys.Process } fails { Stop } {
+    let out = Seen { skipped: why.clone() }
+    for st in chart.stories {
+        let last = st.ids.len() - 1
+        let end = st.ids[last].clone()
+        let .Some(n) = node_named(chart.nodes, end) else { continue }
+        let node = chart.nodes[n]
+        if !node.fails.is_empty() { continue }
+        let pred = if node.state.is_empty() { "\\E x \\in DOMAIN ${j.chart} : ${j.chart}[x] = \"$end\"" } else { node.state.clone() }
+        let e = check_module(j, dir, sections, Module { name: "Witness", rule: "WitnessNotReached", body: "~($pred)" }, "")?
+        if e.code == .Some(0) {
+            out.told.push(Told { name: st.name.clone(), reach: .Never })
+            continue
+        }
+        if e.code != .Some(12) { stop("witness check failed (${meaning(e.code)}) for: $pred\n${tail(e.out, 25)}")? }
+        let t = parse_trace(e.out)
+        let steps = walk(t.states, j.chart)
+        let path = visited(t.states, j.chart, if steps.is_empty() { "user" } else { steps[steps.len() - 1].actor.clone() })
+        let drawn = if node.state.is_empty() { st.ids.clone() } else { st.ids[0..last].to_vec() }
+        let line = " > ${std.text.join(path, " > ")} > "
+        // Only the shortest witness is checked.
+        let along = line.contains(" > ${std.text.join(drawn, " > ")} > ")
+        out.told.push(Told { name: st.name.clone(), reach: if along { .Works } else { .Elsewhere }, path })
+    }
+    out
+}

@@ -1,0 +1,331 @@
+/// Model-checks a TLA+ spec with everystate, a Spock spec with Spock, and ties both to a statechart.
+namespace tla_chart
+
+pub const USAGE: str = r#"usage: tla-chart COMMAND
+
+  run SPEC.tla [--config C.cfg] [--fix FIXED.cfg] [--viz CHART.viz] [-o OUT.viz] [--chart ui]
+               [--require-rule NAME ...] [--timeout 300] [--graph-limit 20000]
+  pipeline SPEC.tla --spock SPEC.spock [--spock-model M] [--spock-fix F] [--spock-prove P]
+               [--action-map S=T ...] [--fields f1,f2] [--trace BAD.jsonl] [--good-trace GOOD.jsonl]
+               [--require-actions A,B] [--require-fields f1,f2] [every option of run]
+  bridge SPEC.spock SPEC.tla [--model M] [--config C.cfg] [--fix FIXED.cfg] [--action-map S=T ...]
+               [--fields f1,f2] [-o TRACE.jsonl] [--timeout 300]
+  conform TRACE.jsonl SPEC.tla [--config C.cfg] [everystate conform options]
+  types SPEC.tla [--config C.cfg] [-o SPEC.types.ts] [--timeout 300]
+  log TRACE.txt [--chart ui]     narrate a TLC-format trace printed elsewhere; - for stdin
+  engine [--spock | --all]       print the pinned checkers' paths, fetching them once
+
+run checks every rule in the config: each INVARIANT, deadlock unless the config turns it off, each PROPERTY. A broken
+rule prints its shortest counterexample and is dropped for a rerun, so one bug does not hide the next. --fix checks the
+fixed config the same way. --viz compares the model's full state graph with the chart drawn before modeling and writes
+it back marked: ! counterexample or undrawn step, + works only after the fix, ? never reached along the drawn path.
+
+conform checks a JSON-lines log of the real code: exit 0 conforms, 20 does not, 12 allowed but breaks an invariant.
+Exit 0 every rule of the final model holds, 1 one breaks, 2 an error or a rule left unchecked, 3 SETUP NEEDED."#
+
+/// A message for the user; the program prints it and exits with `code`.
+pub struct Stop { pub msg: str, pub code: u8 = 1 }
+
+pub fn stop(msg: str) fails { Stop } { fail Stop { msg: msg.clone() } }
+
+fn misuse(msg: str) fails { Stop } { fail Stop { msg: "$msg; see tla-chart --help", code: 2 } }
+
+/// Command-line options, with everything else in `rest`.
+pub struct Opts {
+    pub config: str = "",
+    pub fix: str = "",
+    pub viz: str = "",
+    pub out: str = "",
+    pub chart: str = "ui",
+    pub timeout: u64 = 300,
+    pub graph_limit: u64 = 20000,
+    pub require_rule: Vec<str> = [],
+    pub spock: str = "",
+    pub spock_model: str = "",
+    pub spock_fix: str = "",
+    pub spock_prove: str = "",
+    pub model: str = "",
+    pub action_map: Vec<str> = [],
+    pub fields: Vec<str> = [],
+    pub trace: str = "",
+    pub good_trace: str = "",
+    pub require_actions: Vec<str> = [],
+    pub require_fields: Vec<str> = [],
+    pub rest: Vec<str> = [],
+}
+
+fn allowed(cmd: str) -> str {
+    match cmd {
+        "run" => " --config --fix --viz -o --chart --timeout --graph-limit --require-rule "
+        "pipeline" => " --config --fix --viz -o --chart --timeout --graph-limit --require-rule --spock --spock-model --spock-fix --spock-prove --action-map --fields --trace --good-trace --require-actions --require-fields "
+        "bridge" => " --config --fix -o --timeout --model --action-map --fields "
+        "types" => " --config -o --timeout "
+        "log" => " --chart "
+        "conform" => " --config "
+        _ => " "
+    }
+}
+
+fn whole(name: str, text: str) -> u64 fails { Stop } {
+    try { std.text.parse_u64(text)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => { fail Stop { msg: "$name needs a whole number, got $text", code: 2 } }
+    }
+}
+
+fn set_opt(mut o: Opts, name: str, v: str) fails { Stop } {
+    match name {
+        "--config" => { o.config = v.clone() }
+        "--fix" => { o.fix = v.clone() }
+        "--viz" => { o.viz = v.clone() }
+        "-o" => { o.out = v.clone() }
+        "--chart" => { o.chart = v.clone() }
+        "--timeout" => { o.timeout = whole(name, v)? }
+        "--graph-limit" => { o.graph_limit = whole(name, v)? }
+        "--require-rule" => { o.require_rule.push(v.clone()) }
+        "--spock" => { o.spock = v.clone() }
+        "--spock-model" => { o.spock_model = v.clone() }
+        "--spock-fix" => { o.spock_fix = v.clone() }
+        "--spock-prove" => { o.spock_prove = v.clone() }
+        "--model" => { o.model = v.clone() }
+        "--action-map" => { o.action_map.push(v.clone()) }
+        "--fields" => { o.fields.push(v.clone()) }
+        "--trace" => { o.trace = v.clone() }
+        "--good-trace" => { o.good_trace = v.clone() }
+        "--require-actions" => { o.require_actions.push(v.clone()) }
+        "--require-fields" => { o.require_fields.push(v.clone()) }
+        _ => { misuse("unknown option $name")? }
+    }
+}
+
+/// `conform` keeps options it does not know, in order, for everystate.
+pub fn options(cmd: str, args: [str]) -> Opts fails { Stop } {
+    let o = Opts {}
+    let mine = allowed(cmd)
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        let p = if a.starts_with("--") { cut(a, "=") ?? (a.clone(), "") } else { (a.clone(), "") }
+        if !a.starts_with("-") || a == "-" || (cmd == "conform" && !mine.contains(" ${p.0} ")) {
+            o.rest.push(a)
+            continue
+        }
+        if !mine.contains(" ${p.0} ") { misuse("$cmd has no option ${p.0}")? }
+        if a.contains("=") && a.starts_with("--") {
+            set_opt(mut o, p.0, p.1)?
+            continue
+        }
+        if i >= args.len() { misuse("$a needs a value")? }
+        set_opt(mut o, a, args[i])?
+        i += 1
+    }
+    let want: u64 = if cmd == "bridge" || cmd == "conform" { 2 } else { 1 }
+    if o.rest.len() < want || (cmd != "conform" && o.rest.len() > want) { misuse("$cmd takes $want file${if want == 1 { "" } else { "s" }}")? }
+    if cmd == "pipeline" && o.spock.is_empty() { misuse("pipeline needs --spock SPEC.spock")? }
+    o
+}
+
+pub fn start(cmd: std.sys.Command) -> std.sys.Output needs { std.sys.Process } fails { Stop } {
+    try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => { fail Stop { msg: "could not run ${cmd.program}" } }
+    }
+}
+
+pub fn run(program: str, move args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { Stop } {
+    let cmd = std.sys.command(program)
+    cmd.args = move args
+    start(cmd)?
+}
+
+pub fn ok(o: std.sys.Output) -> bool { o.status == .Code { code: 0 } }
+
+pub fn read(path: str) -> str needs { std.sys.Fs } fails { Stop } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => { fail Stop { msg: "$path: cannot read file" } }
+        std.Malformed { .. } => { fail Stop { msg: "$path: not UTF-8 text" } }
+    }
+}
+
+pub fn save(path: str, text: str) needs { std.sys.Fs } fails { Stop } {
+    try { std.sys.write_text(path, text)? } catch {
+        std.sys.IoError { .. } => { fail Stop { msg: "$path: cannot write file" } }
+    }
+}
+
+pub fn say(text: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(std.bytes.of_str("$text\n"))? } catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("could not write to stdout") }
+    }
+}
+
+/// Splits at the first `sep`.
+pub fn cut(text: str, sep: str) -> Option<(str, str)> {
+    try {
+        let p = std.text.split_once(text, sep)?
+        .Some((p.before.clone(), p.after.clone()))
+    } catch { std.NotFound { .. } => .None }
+}
+
+/// Splits at the last `sep`.
+pub fn cut_last(text: str, sep: str) -> Option<(str, str)> {
+    try {
+        let p = std.text.rsplit_once(text, sep)?
+        .Some((p.before.clone(), p.after.clone()))
+    } catch { std.NotFound { .. } => .None }
+}
+
+/// The last `n` lines.
+pub fn tail(text: str, n: u64) -> str {
+    let lines = [l.clone() for l in text.trim().lines()]
+    let from = if lines.len() > n { lines.len() - n } else { 0 }
+    std.text.join(lines[from..lines.len()].to_vec(), "\n")
+}
+
+pub fn absolute(path: str) -> str needs { std.sys.Env } {
+    if path.starts_with("/") { return path.clone() }
+    "${std.sys.Env.var("PWD") ?? "."}/${after(path, "./") ?? path.clone()}"
+}
+
+pub fn base(path: str) -> str { (cut_last(path, "/") ?? ("", path.clone())).1.clone() }
+
+pub fn folder(path: str) -> str { (cut_last(path, "/") ?? (".", "")).0.clone() }
+
+/// The path without its extension.
+pub fn stem(path: str) -> str {
+    let name = base(path)
+    let .Some(p) = cut_last(name, ".") else { return path.clone() }
+    path[0..path.len() - name.len() + p.0.len()].clone()
+}
+
+pub fn config_of(o: Opts, spec: str) -> str needs { std.sys.Env } {
+    if o.config.is_empty() { "${stem(spec)}.cfg" } else { absolute(o.config) }
+}
+
+pub fn fix_of(o: Opts) -> str needs { std.sys.Env } { if o.fix.is_empty() { "" } else { absolute(o.fix) } }
+
+/// Verdicts for one config and, with a chart, how its model compares.
+struct Task { job: Job, dir: str, chart: Option<Chart> }
+
+fn check_one(t: Task) -> Checked needs { std.sys.Fs, std.sys.Process } {
+    let out = Checked { rules: Rules { cfg: t.job.cfg.clone(), verdicts: [] } }
+    try {
+        std.sys.Fs.make_dir_all(t.dir)?
+        out.rules = check_rules(t.job, t.dir)?
+        if t.chart is .Some(c) { out.seen = look(t.job, t.dir, c, out.rules.space)? }
+    } catch {
+        Stop { msg, code } => {
+            out.err = msg
+            out.code = code
+        }
+        std.sys.IoError { .. } => {
+            out.err = "${t.dir}: cannot make folder"
+            out.code = 2
+        }
+    }
+    out
+}
+
+/// Checks the current and the fixed config side by side, then reports and draws them in order.
+pub fn check_and_draw(o: Opts, j: Job, dir: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Stop } {
+    let chart: Option<Chart> = if o.viz.is_empty() { .None } else { .Some(parse_chart(read(o.viz)?)) }
+    let tasks: Vec<Task> = [Task { job: j.clone(), dir: "$dir/current", chart: chart.clone() }]
+    if !o.fix.is_empty() { tasks.push(Task { job: Job { cfg: fix_of(o), ..j.clone() }, dir: "$dir/fixed", chart: chart.clone() }) }
+    let done = std.tasks.par_map_dynamic(tasks, 1, check_one)
+    let labels = ["current", "fixed"]
+    for i in 0..done.len() {
+        if done[i].rules.verdicts.is_empty() && !done[i].err.is_empty() { fail Stop { msg: done[i].err.clone(), code: done[i].code } }
+        say(report_rules(labels[i], done[i].rules))
+    }
+    let fixed: Option<Checked> = if done.len() > 1 { .Some(done[1].clone()) } else { .None }
+    if chart is .Some(c) { write_chart(Marking { viz: o.viz.clone(), out: o.out.clone(), chart: o.chart.clone() }, mut c, done[0], fixed)? }
+    verdict_code(done[0].rules, if fixed is .Some(f) { .Some(f.rules.clone()) } else { .None })
+}
+
+fn run_cmd(o: Opts, dir: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Stop } {
+    let spec = absolute(o.rest[0])
+    let cfg = config_of(o, spec)
+    require_coverage(cfg, o.fix, o.require_rule)?
+    let es = everystate()?
+    check_and_draw(o, Job { es, spec, cfg, chart: o.chart.clone(), timeout: o.timeout, limit: o.graph_limit }, dir)?
+}
+
+fn log_cmd(o: Opts) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    let text = if o.rest[0] != "-" { read(o.rest[0])? } else {
+        try { std.text.from_utf8_lossy(std.sys.Stdio.read_all_bytes(1 << 30)?) } catch { _ => { fail Stop { msg: "cannot read stdin" } } }
+    }
+    let t = parse_trace(text)
+    if t.states.is_empty() {
+        say("no trace in the log")
+        return 0
+    }
+    let steps = walk(t.states, o.chart)
+    say("counterexample for ${violated(text) ?? "?"}, ${steps.len()} steps:\n${story_of(steps, t.back, "  ")}")
+    1
+}
+
+/// everystate conform with the pinned engine; its exit code is the result.
+fn conform_cmd(o: Opts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop } {
+    let spec = absolute(o.rest[1])
+    let cmd = std.sys.command(everystate()?)
+    cmd.args = ["conform", "-trace", absolute(o.rest[0]), "-config", config_of(o, spec)]
+    for x in o.rest[2..o.rest.len()] { cmd.args.push(x.clone()) }
+    cmd.args.push(base(spec))
+    cmd.cwd = folder(spec)
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    ended(start(cmd)?).code ?? 2
+}
+
+fn engine_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop } {
+    let which_ = if args.is_empty() { "" } else { args[0].clone() }
+    match which_ {
+        "" => { say(everystate()?) }
+        "--spock" => { say(spock()?) }
+        "--all" => { say("everystate: ${everystate()?}\nspock: ${spock()?}") }
+        _ => { misuse("engine takes --spock or --all")? }
+    }
+    0
+}
+
+fn in_folder(cmd: str, o: Opts, dir: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Stop } {
+    match cmd {
+        "run" => run_cmd(o, dir)?
+        "pipeline" => pipeline(o, dir)?
+        "bridge" => bridge(o, dir)?
+        _ => types(o, dir)?
+    }
+}
+
+fn dispatch(cmd: str, args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Stop } {
+    if cmd == "engine" { return engine_cmd(args)? }
+    if allowed(cmd) == " " { misuse("unknown command $cmd")? }
+    let o = options(cmd, args)?
+    if cmd == "log" { return log_cmd(o)? }
+    if cmd == "conform" { return conform_cmd(o)? }
+    let made = run("/bin/sh", ["-c", "PATH=$$PATH:/usr/bin:/bin; mktemp -d \"$${TMPDIR:-/tmp}/tla-chart.XXXXXX\""])?
+    if !ok(made) { stop("cannot make a temporary folder")? }
+    let dir = made.stdout.trim().clone()
+    let done = try in_folder(cmd, o, dir)
+    run("/bin/sh", ["-c", "PATH=$$PATH:/usr/bin:/bin; rm -rf -- \"$$1\"", "sh", dir])?
+    done?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.is_empty() || args.contains("-h") || args.contains("--help") {
+            std.sys.Stdio.eprintln(USAGE)
+            return if args.is_empty() { 2 } else { 0 }
+        }
+        if args[0] == "--version" {
+            say("tla-chart 8 ($ENGINE, $SPOCK_ENGINE)")
+            return 0
+        }
+        try { dispatch(args[0], args[1..args.len()])? } catch {
+            Stop { msg, code } => {
+                std.sys.Stdio.eprintln(msg)
+                code
+            }
+        }
+    }
+}

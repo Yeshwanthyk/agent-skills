@@ -1,0 +1,216 @@
+/// Pages, images and examples made from `.viz` text.
+namespace viz_cli
+
+/// Lowercase letters and digits of a title, joined by dashes.
+fn slug(title: str) -> str {
+    let out = ""
+    let gap = false
+    for b in std.bytes.of_str(std.text.ascii_lower_str(title)) {
+        if !std.text.is_ascii_alnum(b) { gap = true; continue }
+        if gap && !out.is_empty() { out.push("-") }
+        gap = false
+        out.push_byte(b & 127)
+    }
+    out
+}
+
+/// A file name for a diagram: its `title`, or the name of its first section.
+fn name_of(text: str) -> str {
+    let name = ""
+    for line in text.lines() {
+        if line.starts_with("title ") { return slug(line[6..line.len()]) }
+        if name.is_empty() && line.starts_with("== ") {
+            if cut(line[3..line.len()], " ") is .Some((_, rest)) { name = slug(rest) }
+        }
+    }
+    if name.is_empty() { "stdin" } else { name }
+}
+
+/// The path to read for an input argument. `-` saves stdin under the diagram's name first, so a later change is an edit.
+pub fn source(arg: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    if arg != "-" { return arg.clone() }
+    let text = try { std.sys.Stdio.read_all_bytes(16u64 << 20)?.to_str()? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => { fail Stop { msg: "stdin: cannot read text" } }
+    }
+    let path = "/tmp/viz/${name_of(text)}.viz"
+    save(path, text)?
+    std.sys.Stdio.eprintln("saved $path")
+    path
+}
+
+/// File name without folders or its last extension.
+pub fn stem(path: str) -> str {
+    let parts = path.split("/")
+    let name = parts[parts.len() - 1].clone()
+    if cut_last(name, ".") is .Some((a, _)) { if !a.is_empty() { return a } }
+    name
+}
+
+/// The parser's report: any errors, then what each section holds.
+pub fn check(src: str) -> Report needs { std.sys.Env, std.sys.Process } fails { Stop } {
+    let r = run("node", [skill("scripts/parse.cjs"), "check", src.clone()])?
+    Report { failed: !ok(r), text: "${r.stderr}${r.stdout}".trim().clone() }
+}
+
+/// What a page looks like at a chat frame's width: `height N`, then any layout problems.
+fn measure(path: str) -> str needs { std.sys.Env, std.sys.Process } fails { Stop } {
+    let r = run("node", [skill("scripts/shot.mjs"), "measure", path.clone(), "728"])?
+    if ok(r) { r.stdout } else { "not measured: ${r.stderr.trim()}" }
+}
+
+/// A page holding the drawing code and one block of viz text. A chat frame supplies its own background.
+pub fn page(viz: str, code: str, css: str) -> str {
+    let body = viz.replace("</script", "<\\/script")
+    "<!doctype html><html><head><meta charset=utf-8><meta name=viewport content=\"width=device-width\"><style>$css</style></head><body><script>$code</script>\n<script type=\"text/viz\">\n$body\n</script></body></html>\n"
+}
+
+const BROWSER_CSS: str = "html{background:#0a0a0a;color:#e9e6e1}body{margin:24px auto;max-width:960px;padding:0 16px}"
+
+/// Checks the source and writes its page. Parse errors stop a chat page, which is also measured; a browser page shows them.
+pub fn page_cmd(arg: str, o: Opts, browser: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop } {
+    let src = source(arg)?
+    let r = check(src)?
+    if r.failed || browser { say(r.text) }
+    if r.failed && !browser { return 1 }
+    let name = if browser { "/tmp/viz/${stem(src)}.html" } else { "/tmp/viz/${stem(src)}.page.html" }
+    let out = if o.out.is_empty() { name } else { o.out.clone() }
+    save(out, page(read(src)?, read(skill("assets/viz.js"))?, if browser { BROWSER_CSS } else { "" }))?
+    say(out)
+    if !browser { say(measure(out)?) }
+    if o.open {
+        // $BROWSER=true lets a test run keep tabs off the screen.
+        let opener = std.sys.Env.var("BROWSER") ?? "open"
+        run(opener, [out])?
+    }
+    if r.failed { 1 } else { 0 }
+}
+
+/// The view a `== ` section draws.
+fn view_of(section: str) -> str {
+    let kind = std.text.split_whitespace(section)
+    if kind.len() < 2 { return "" }
+    if kind[1] != "graph" { return kind[1].clone() }
+    for line in section.lines() { if line.starts_with("view: ") { return line[6..line.len()].trim().clone() } }
+    if section.contains("\nranks:") { "ranked" } else { "flow" }
+}
+
+/// Splits text into its `== ` sections, dropping what comes before the first.
+fn sections(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.lines() {
+        if line.starts_with("== ") { out.push("") }
+        let n = out.len()
+        if n > 0 { out[n - 1].push("$line\n") }
+    }
+    out
+}
+
+/// The shortest section in the shipped examples that uses `view`.
+pub fn example(view: str) -> str needs { std.sys.Env, std.sys.Fs } fails { Stop } {
+    let files: Vec<str> = ["charts", "shapes", "order-flow", "submit-diff"]
+    let best = ""
+    for f in files {
+        for s in sections(read(skill("assets/examples/$f.viz"))?) {
+            if view_of(s) == view && (best.is_empty() || s.len() < best.len()) { best = s.clone() }
+        }
+    }
+    if best.is_empty() { stop("no example for $view")? }
+    best.trim_end().clone()
+}
+
+/// Splits a reference file at its headings, leaving fenced lines alone.
+fn topics(md: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let fenced = false
+    for line in md.lines() {
+        if line.starts_with("```") { fenced = !fenced }
+        if !fenced && line.starts_with("##") { out.push("") }
+        let n = out.len()
+        if n > 0 { out[n - 1].push("$line\n") }
+    }
+    out
+}
+
+/// The reference sections whose heading contains `topic`; every heading when it is empty.
+pub fn help(topic: str) -> str needs { std.sys.Env, std.sys.Fs } fails { Stop } {
+    let want = std.text.ascii_lower_str(topic)
+    let found: Vec<str> = []
+    let files: Vec<str> = ["grammar", "charts"]
+    for f in files {
+        for t in topics(read(skill("references/$f.md"))?) {
+            let .Some((heading, _)) = cut(t, "\n") else { continue }
+            if topic.is_empty() { found.push(heading.replace("#", "").trim().clone()) }
+            else if std.text.ascii_lower_str(heading).contains(want) { found.push(t.trim_end().clone()) }
+        }
+    }
+    if found.is_empty() { stop("no help on $topic; viz help lists the topics")? }
+    std.text.join(found, if topic.is_empty() { "\n" } else { "\n\n" })
+}
+
+/// Fills the `<script data-viz></script>` placeholder of an existing page.
+pub fn inline(path: str) needs { std.sys.Env, std.sys.Fs } fails { Stop } {
+    let text = read(path)?
+    let open = "<script data-viz>"
+    let .Some((head, rest)) = cut(text, open) else { fail Stop { msg: "$path: no <script data-viz></script> placeholder" } }
+    let .Some((_, tail)) = cut(rest, "</script>") else { fail Stop { msg: "$path: <script data-viz> is not closed" } }
+    save(path, "$head$open${read(skill("assets/viz.js"))?}</script>$tail")?
+}
+
+/// Static sheet: the drawing at full size on white, without the live page's zoom and scrolling.
+const PNG_CSS: str = "html,body{margin:0;background:#fff}body{padding:24px;display:inline-block}.vz-stage{zoom:1!important}.vz-flow,.vz-cx{overflow:visible!important}.vz-tree{overflow:visible!important;max-height:none!important}.vz-car{visibility:hidden}"
+
+/// The element that holds the picture alone, by section view; empty for a section png cannot export.
+fn drawing(view: str) -> str {
+    match view {
+        "flow" | "ranked" | "seq" | "states" | "stack" | "waits" => ".vz-flow"
+        "tree" | "diff" => ".vz-tree"
+        "sankey" | "timing" | "gantt" | "hist" | "retries" | "causes" | "board" | "stock" => ".vz-cx"
+        _ => ""
+    }
+}
+
+/// Drops the page heading above the first section and picks the paper theme.
+pub fn static_source(text: str) -> str {
+    let out = "theme paper\n"
+    let top = true
+    for line in text.lines() {
+        if line.starts_with("==") { top = false }
+        if top && (line.starts_with("title ") || line.starts_with("sub ") || line.starts_with("theme ")) { continue }
+        out.push("$line\n")
+    }
+    out
+}
+
+/// The picture to take: one element of a page, at a window width.
+pub struct Shot { pub page: str, pub out: str, pub select: str, pub width: str }
+
+/// Screenshots one element; fails when the image would carry the viewer's own controls.
+pub fn shoot(s: Shot) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Stop } {
+    let abs = try { std.path.join(std.sys.Fs.resolve(".")?, s.out) } catch { std.sys.IoError { .. } => s.out.clone() }
+    let r = run("node", [skill("scripts/shot.mjs"), "shot", s.page.clone(), s.width.clone(), abs.clone(), s.select.clone()])?
+    if !ok(r) { stop(if r.stderr.trim().is_empty() { "shot failed" } else { r.stderr.trim() })? }
+    let text = std.text.ascii_lower_str(r.stdout)
+    let chrome: Vec<str> = ["how to read it", "hover a box", "full size", "click:", "stories in this graph", "esc clears"]
+    let seen = [w.clone() for w in chrome if text.contains(w)]
+    if !seen.is_empty() {
+        try { std.sys.Fs.remove(abs)? } catch { std.sys.IoError { .. } => { stop("$abs: has viewer controls in it and cannot be removed")? } }
+        stop("$abs: viewer controls in the image (${std.text.join(seen, ", ")}); not written")?
+    }
+    abs
+}
+
+pub fn png(arg: str, o: Opts) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop } {
+    if o.out.is_empty() { stop("png: -o OUT.png is required")? }
+    let text = static_source(read(source(arg)?)?)
+    let parts = sections(text)
+    if parts.len() != 1 { stop("png: wants exactly one == section, found ${parts.len()} (one image per view)")? }
+    let selector = drawing(view_of(parts[0]))
+    if selector.is_empty() { stop("png: cannot export ${view_of(parts[0])}; graphs, trees, diffs and charts only")? }
+    let dir = "/tmp/viz/${stem(o.out)}.static"
+    save("$dir/in.viz", text)?
+    let r = check("$dir/in.viz")?
+    if r.failed { stop(r.text)? }
+    save("$dir/page.html", page(text, read(skill("assets/viz.js"))?, PNG_CSS))?
+    let width = if o.width.is_empty() { "1600" } else { o.width.clone() }
+    shoot(Shot { page: "$dir/page.html", out: o.out.clone(), select: selector, width })?
+}

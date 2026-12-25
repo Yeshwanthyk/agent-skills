@@ -1,0 +1,5 @@
+Package {
+    name: "meat_review"
+    version: "0.1.0"
+    entry: "meat_review.main"
+}

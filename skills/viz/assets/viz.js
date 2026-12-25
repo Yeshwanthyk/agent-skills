@@ -1,5 +1,5 @@
 /* viz.js: renders compact `text/viz` blocks as interactive graphs (flow, ranked columns, sequence, states, stack),
-   coverage strips, call trees and call diffs. Grammar: ../references/grammar.md. The page holds only data; this file is loaded from the CDN or inlined by scripts/viz.py. */
+   coverage strips, call trees and call diffs. Grammar: ../references/grammar.md. The page holds only data; this file is inlined by scripts/viz. */
 (() => {
   const CSS = `
 .vz{--vz-fg:var(--foreground,#e9e6e1);--vz-dim:var(--muted-foreground,#8a857e);--vz-line:var(--border,rgba(255,255,255,.13));

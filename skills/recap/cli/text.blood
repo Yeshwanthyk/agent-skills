@@ -1,0 +1,181 @@
+namespace recap_cli
+
+/// `s` on one line, at most `cap` bytes and then `…`, cut at a character boundary.
+pub fn clip(s: str, cap: u64) -> str {
+    let out = std.text.with_capacity(cap)
+    let gap = false
+    for c in s.split("\n") {
+        let line = c.trim()
+        if line == "" { continue }
+        let sep = if gap { " / " } else { "" }
+        gap = true
+        let used = out.len() + sep.len()
+        if used + line.len() > cap {
+            if used < cap { out.push("$sep${line[0..line.floor_char_boundary(cap - used)]}") }
+            out.push("…")
+            return out
+        }
+        out.push(sep)
+        out.push(line)
+    }
+    out
+}
+
+fn is_word(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_' || b == '-' || b == '.' || b == '+' || b == '@' || b == '%'
+}
+
+const TOKENS: [str; 25] = ["sk-", "sk_", "pk_live", "rk_live", "ghp_", "gho_", "ghs_", "ghu_", "github_pat_", "glpat-", "xoxb-", "xoxp-", "xapp-", "AKIA", "ASIA", "AIza", "eyJ", "npm_", "hf_", "ya29.", "whsec_", "lin_api_", "dop_v1_", "sbp_", "shpat_"]
+const NAMES: [str; 15] = ["KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "_key", "_token", "token", "secret", "password", "Authorization", "apiKey", "Cookie", "cookie", "passwd"]
+
+/// Whether one run of word characters looks like a credential or an email address.
+fn is_secret(w: str) -> bool {
+    for t in TOKENS { if w.starts_with(t) && w.len() >= 16 { return true } }
+    let at = w.find("@") ?? 0
+    if at > 0 && w[at..w.len()].contains(".") && !w.contains("@v") { return true }
+    if w.len() < 32 { return false }
+    let upper = false
+    let lower = false
+    let digit = false
+    for i in 0..w.len() {
+        let b = w.byte(i)
+        upper = upper || (b >= 'A' && b <= 'Z')
+        lower = lower || (b >= 'a' && b <= 'z')
+        digit = digit || (b >= '0' && b <= '9')
+    }
+    upper && lower && digit
+}
+
+fn names_secret(w: str) -> bool {
+    for n in NAMES { if w.ends_with(n) { return true } }
+    false
+}
+
+/// Where a known credential starts inside a word, as in `key-ghp_...`, or the word's length.
+fn token_in(w: str) -> u64 {
+    let at = w.len()
+    for t in TOKENS {
+        // Three letters also occur inside ordinary words, such as `task-`.
+        if t.len() < 4 { continue }
+        let i = std.text.find_from(w, t, 0) ?? continue
+        // A credential has digits; `run_npm_install_everything` does not.
+        if w.len() - i >= 16 && has_digit(w[i..w.len()]) { at = std.num.min(at, i) }
+    }
+    at
+}
+
+fn has_digit(w: str) -> bool {
+    for i in 0..w.len() { if w.byte(i) >= '0' && w.byte(i) <= '9' { return true } }
+    false
+}
+
+/// `s` with credentials, email addresses and values given to secret-looking names replaced.
+pub fn redact(s: str) -> str {
+    if s.contains("PRIVATE KEY-----") { return "[REDACTED private key]" }
+    let out = std.text.with_capacity(s.len())
+    let i: u64 = 0
+    let armed = false
+    while i < s.len() {
+        let start = i
+        let word = is_word(s.byte(i))
+        // The letter of an escape such as `\n` is not part of the word after it.
+        if i > 0 && s.byte(i - 1) == '\\' && (s.byte(i) == 'n' || s.byte(i) == 't' || s.byte(i) == 'r') {
+            i += 1
+            out.push(s[start..i])
+            continue
+        }
+        while i < s.len() && is_word(s.byte(i)) == word { i += 1 }
+        let part = s[start..i]
+        if !word {
+            if part.len() > 4 || part.contains("$") || part.contains("/") { armed = false }
+            out.push(part)
+        } else if part == "Bearer" || part == "Basic" {
+            out.push(part)
+            armed = true
+        } else if is_secret(part) || (armed && part.len() >= 8) {
+            out.push("[REDACTED]")
+            armed = false
+        } else if token_in(part) < part.len() {
+            out.push("${part[0..token_in(part)]}[REDACTED]")
+            armed = false
+        } else {
+            out.push(part)
+            armed = names_secret(part) && i < s.len() && (s.byte(i) == '=' || s.byte(i) == ':' || s.byte(i) == '"')
+        }
+    }
+    out
+}
+
+/// Text safe to print. Redacted before the cut, so half a credential cannot slip through.
+pub fn safe(s: str, cap: u64) -> str {
+    // Nothing past a few times the cap can reach the output.
+    let near = s[0..s.floor_char_boundary(std.num.min(s.len(), cap * 4 + 4096))]
+    clip(redact(near), cap)
+}
+
+/// `s` without each `<tag ...>...</tag>` block, which hosts add around the user's words.
+fn without(s: str, tag: str) -> str {
+    let open = "<$tag"
+    let close = "</$tag>"
+    let out = ""
+    let at: u64 = 0
+    loop {
+        let from = std.text.find_from(s, open, at) ?? s.len()
+        out.push(s[at..from])
+        if from == s.len() { return out }
+        let end = std.text.find_from(s, close, from) ?? s.len()
+        if end == s.len() { return out }
+        at = end + close.len()
+    }
+}
+
+/// The comments a user left on quoted replies, each with the words it is about.
+fn comments(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let open = std.text.find_from(s, "<assistant_citations>", 0) ?? return out
+    let from = std.text.find_from(s, "\n[", open) ?? return out
+    let end = std.text.find_from(s, "\n]", from) ?? return out
+    try {
+        let it = std.json.Cursor.new(std.bytes.of_str(s[from + 1..end + 2]))
+        while it.next_elem()? is .Some(e) {
+            let .Some(c) = e.opt_field("citation")? else { continue }
+            let said = c.str_or("comment", "")?
+            if said != "" { out.push("$said (on “${clip(c.str_or("text", "")?, 60)}”)") }
+        }
+    } catch { std.json.Bad { .. } => { out.push("(a comment on quoted text could not be read)") } }
+    out
+}
+
+const HOST: [str; 15] = ["<task-notification>", "Delegated task", "Background command", "# AGENTS.md", "<environment_context>", "<local-command", "<user_instructions>", "<turn_aborted>", "Another Claude session", "This session is being continued", "Base directory for this skill", "[Image: ", "[T3 Code: the agent", "Caveat: The messages below", "Your claude.ai usage limit"]
+
+/// A brief from another agent, without the host's note on who sent it.
+pub fn brief(raw: str) -> str {
+    if !raw.trim_start().starts_with("[T3 Code: the agent") { return raw.clone() }
+    let end = std.text.find_from(raw, "]", 0) ?? return raw.clone()
+    "(from another agent) ${raw[end + 1..raw.len()].trim()}"
+}
+
+/// What the user typed in a user-slot message, or nothing when a host or another agent wrote it.
+pub fn typed(raw: str) -> str {
+    let t = without(raw, "system-reminder")
+    let lead = t.trim()
+    for h in HOST { if lead.starts_with(h) { return "" } }
+    if lead == "Tool loaded." || lead.starts_with("[Request interrupted") { return "" }
+    if lead.contains("<command-name>") {
+        return "${between(lead, "<command-name>", "</command-name>")} ${between(lead, "<command-args>", "</command-args>")}".trim().clone()
+    }
+    let own = std.text.splitn(lead, "## My request for Codex:", 2)
+    let words = without(own[own.len() - 1], "assistant_citations")
+    for i in 1..10 { words = words.replace("[assistant-quote-$i]", "") }
+    let parts = comments(lead)
+    if words.trim() != "" { parts.push(words.trim().clone()) }
+    std.text.join(parts, "\n")
+}
+
+/// The text between two marks, or nothing.
+pub fn between(s: str, open: str, close: str) -> str {
+    let from = std.text.find_from(s, open, 0) ?? return ""
+    let start = from + open.len()
+    let end = std.text.find_from(s, close, start) ?? return ""
+    s[start..end].clone()
+}

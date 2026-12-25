@@ -7,10 +7,10 @@ description: "Route nontrivial work to skills, playbooks and principles."
 
 ## Run
 
-- Once loaded, match each new ask or scope change to Triggers. A direct invocation wins. Ignore names in quoted material. Read the matching method and apply its linked principles at the decision. Reuse loaded instructions. Handle small, settled work directly.
+- Match each new ask or scope change to Triggers and read that method. A direct invocation wins. Ignore names in quoted material. Handle small, settled work directly.
 - On hosts that fetch one skill at a time, call the skill tool with the sibling folder name before following a link into that folder. Playbooks and principles live under `yesh-router`.
-- Follow the notes linked at the decision. For nontrivial work outside a method, consult the [principle index](references/principles.md) and open only matching notes.
-- Track progress internally. Preserve completed work when the user steers. After a context gap recover the goal, current step and outstanding proof from the thread or [session records](references/session-records.md).
+- Four [principles](references/principles.md) hold the house rules for proof, simplicity, state and boundaries. Open one when that decision comes up.
+- After a context gap recover the goal, current step and outstanding proof from the thread or [session records](references/session-records.md).
 - Stay within the user's authority for edits, credentials and external actions. Make reversible choices and disclose material assumptions. Ask for missing goals, product direction or consequential irreversible choices.
 - Follow the nearest repo precedent. For changes mixing behavior and refactoring, check [change shape](../plan/references/change-shape.md).
 - Before delegating read the [contract](references/delegation.md) and [routing table](references/routing.md). Wait for approval when the contract requires it.
@@ -37,8 +37,7 @@ Use one main method plus any needed for distinct subtasks. Respect *On request* 
 - extract a visual reference or build from taste/ → [extract-taste](../extract-taste/SKILL.md)
 
 **Measure**
-- one-off slowdown or regression → [perf-issue](playbooks/perf-issue.md)
-- sustained improvement toward a target → [hillclimb](playbooks/hillclimb.md)
+- slowdown, performance regression or improvement toward a target → [hillclimb](playbooks/hillclimb.md)
 - vet a performance number before using it → [benchmark-checklist](../benchmark-checklist/SKILL.md)
 
 **Review and verify**
@@ -51,10 +50,8 @@ Use one main method plus any needed for distinct subtasks. Respect *On request* 
 - compare agent behavior across skill changes → [eval](playbooks/eval.md)
 
 **Coordinate**
-- fan out, race or combine candidates → [swarm](../swarm/SKILL.md)
-- substantial work without a matching playbook → [figure-it-out](playbooks/figure-it-out.md)
+- split work across agents, race, combine candidates or coordinate a multi-owner program → [swarm](../swarm/SKILL.md)
 - *On request:* agent-inbox or the vault → [agent-inbox](../agent-inbox/SKILL.md)
-- coordinate a program, migration or multiple owners → [orchestrate](playbooks/orchestrate.md)
 - commit, push, PR, merge, deploy or cleanup → [ship](playbooks/ship.md)
 - decision trail or review later (alongside the task) → [decision trail](references/decision-trail.md)
 - Rex tabs, panes, terminal output or dbbie → [rex](../rex/SKILL.md)
@@ -65,8 +62,7 @@ Use one main method plus any needed for distinct subtasks. Respect *On request* 
 
 **Explain and write**
 - show me, draw or sketch → [show-me](../show-me/SKILL.md)
-- status board or visual handoff → [emphasis](../emphasis/SKILL.md)
-- viz, visualize, interactive diagram or chart → [viz](../viz/SKILL.md)
+- viz, visualize, status board, visual handoff, interactive diagram or chart → [viz](../viz/SKILL.md)
 - unslop, trim prose, summarize an answer or use plain mode (“bro”) → [unslop](../unslop/SKILL.md)
 
 **Improve the method** (*on request*)

@@ -49,7 +49,7 @@ Inspect the repository before asking the user:
 2. **Launch.** Find the authoritative start command, prerequisites, readiness signal, and teardown path. Launch reaches a usable state from an empty data directory, including migrations and seed data. Ready means usable, not that a process answers: a database health check can pass while its init scripts still run. For a short-lived CLI or TUI, launch builds once and each drive starts in its own isolated PTY or tmux session.
 3. **Doctor.** Define one read-only check that confirms the intended build, process, endpoint, authentication, and isolated state are safe to drive.
 4. **Drive.** Prefer an existing harness. Otherwise use stable semantic controls through the harness's browser or UI tools, exact CLI prompts through a PTY-capable harness, or HTTP requests for a service.
-5. **Evidence.** Identify observable proof: actions and resulting UI state, terminal output and exit status, response bodies, logs, or persisted side effects. When the safe path is a dry-run or test mode, observe what it actually skips (files, network, git refs) rather than trusting its name. When choosing what each check asserts, read [test-behavior](../yesh-router/references/principles/test-behavior.md). Mock only where a production boundary already isolates the external system.
+5. **Evidence.** Identify observable proof: actions and resulting UI state, terminal output and exit status, response bodies, logs, or persisted side effects. When the safe path is a dry-run or test mode, observe what it actually skips (files, network, git refs) rather than trusting its name. Mock only where a production boundary already isolates the external system.
 6. **Isolation.** Determine how runs separate ports, profiles, data directories, and accounts. State when concurrent driving is unsafe.
 
 When launch or doctor cannot complete, return `blocked`. A missing asset the surface never uses (a static dir, a sample config) may be created as marked verification scaffolding and removed in cleanup.
@@ -65,7 +65,7 @@ Write the skill in the repository's configured skill location, with a `verify-<a
 - **Cleanup**: the owned runtime state to remove and the evidence path to keep.
 - **Features**: a pointer to `features/README.md` and its feature recipes, written per [feature-map](references/feature-map.md).
 
-When a launch, doctor, or drive step is repeated or fragile, ship it as a rerunnable script inside the skill and document its invocation; read [build-the-lever](../yesh-router/references/principles/build-the-lever.md) before choosing between script and prose. Every shipped script passes the repository's own lint, type check, and hooks before Prove; a verifier that breaks a stop hook is a verifier defect.
+When a launch, doctor, or drive step is repeated or fragile, ship it as a rerunnable script inside the skill and document its invocation. Every shipped script passes the repository's own lint, type check, and hooks before Prove; a verifier that breaks a stop hook is a verifier defect.
 
 ### Prove the skill
 
@@ -87,7 +87,7 @@ When the seed data lacks a precondition a journey needs, the journey reports a f
 Audit skips step 7 and reports `findings` or `clean`. Repair runs every step.
 
 1. **Locate.** Find the project-local skill by what it does: launches and drives a surface, with launch, doctor, drive, cleanup, and feature-map instructions. A skill that runs a model checker, prover, or code-level verifier against named code belongs to [formal-verification-skill](../formal-verification-skill/SKILL.md). Ask the user to choose when several qualify. Switch to Create when none exists and the user wants one.
-2. **Index.** Reconcile `features/README.md` with its feature files. Mark dead entries, and propose only features backed by a concrete registered surface, per [feature-map](references/feature-map.md). Sweep commits since the last audit for user-facing surfaces the map lacks, naming a concrete source path for each. When prior run summaries or session records must be reconciled against live behavior, read [evidence-lifecycle](../yesh-router/references/principles/evidence-lifecycle.md).
+2. **Index.** Reconcile `features/README.md` with its feature files. Mark dead entries, and propose only features backed by a concrete registered surface, per [feature-map](references/feature-map.md). Sweep commits since the last audit for user-facing surfaces the map lacks, naming a concrete source path for each. Live behavior outranks prior run summaries and session records.
 3. **Source review.** Account for each feature recipe in scope against current entry points and implementation, with concise source evidence and a proposed live recipe per feature. Use the [shared delegation contract](../yesh-router/references/delegation.md) when delegation earns its overhead.
 4. **Reconcile.** Verify suspected drift and combine overlapping live recipes into the fewest safe application states.
 5. **Live pass.** Run doctor, then drive the mapped features in scope. Required in Audit too: an audit with no live drive returns `blocked`, never `clean` or `findings`. A doctor failure caused by skill drift is drift: in Repair, fix it and retry once before returning `blocked`. Record `verified-unreachable` only with its route and prerequisite; any other gap in coverage is `blocked`.

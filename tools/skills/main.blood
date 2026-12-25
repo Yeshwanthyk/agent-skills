@@ -1,0 +1,194 @@
+/// The repo's own tool: checks the skills, builds the Claude Code mode and runs the evals.
+namespace skills_tool
+
+pub const USAGE: str = r#"usage: skills check [ROOT]        links, router coverage, principle index, retired names
+       skills mode [--check] [--skills-dir DIR] [--out FILE] [--source FILE]
+                   [--no-hook] [--no-shell] [--no-attribution]
+                                  build the Claude Code output style and its settings
+       skills eval COMMAND        list, run, report, compare, regrade, view, lint, new
+"#
+
+const EVAL_USAGE: str = r#"usage: skills eval list    [CASES]
+       skills eval run     [CASES] [--harness claude|pi] [--model M] [--effort E] [--tier route|task]
+                           [--activation plain|router|preload|minimal|native] [--skills DIR]
+                           [--repeat N] [--jobs N] [--label TEXT] [--keep-ws]
+       skills eval report  [RUN]            what passed, what each case used, cost
+       skills eval compare BASE HEAD        cases that flipped between two runs
+       skills eval regrade [RUN]            grade saved transcripts again; no model calls
+       skills eval view    [RUN…] [--out FILE]   one HTML page of runs
+       skills eval lint    [--skills DIR]   static checks; no model calls
+       skills eval new     [--base REF] [--ids] [--strict]   cases added or changed since REF
+CASES  --only ID…  --file NAME…  --tag TAG…
+RUN    a folder, or a name under eval/results; the latest when left out
+"#
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let a = std.os.args()
+        try { answer(a)? } catch {
+            Stop { msg } => {
+                std.sys.Stdio.eprintln("skills: $msg")
+                1
+            }
+        }
+    }
+}
+
+fn answer(a: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Stop } {
+    if a.len() > 0 && a.len() < 3 && a[0] == "check" {
+        let (errors, pass) = check(if a.len() == 2 { full(a[1]) } else { repo() })?
+        if errors.is_empty() {
+            say("$pass\n")?
+            return 0
+        }
+        for e in errors { std.sys.Stdio.eprintln(e) }
+        return 1
+    }
+    if a.len() > 0 && a[0] == "mode" { return mode(mode_flags(a)?)? }
+    if a.len() > 1 && a[0] == "eval" { return eval(a)? }
+    std.sys.Stdio.eprintln(if a.len() > 0 && a[0] == "eval" { EVAL_USAGE } else { USAGE })
+    2
+}
+
+fn mode_flags(a: Vec<str>) -> ModeFlags needs { std.sys.Env } fails { Stop } {
+    let f = ModeFlags { skills: full("~/.claude/skills"), out: full("~/.claude/output-styles/powerball.md") }
+    let i: u64 = 1
+    while i < a.len() {
+        let flag = a[i].clone()
+        i += 1
+        if flag == "--check" { f.check = true } else if flag == "--no-hook" { f.hook = false } else if flag == "--no-shell" { f.shell = false } else if flag == "--no-attribution" { f.attribution = false } else {
+            let paths: Vec<str> = ["--skills-dir", "--out", "--source"]
+            if !paths.contains(flag) || i == a.len() { fail Stop { msg: "mode: unknown or incomplete option $flag" } }
+            let path = full(a[i])
+            i += 1
+            if flag == "--skills-dir" { f.skills = path } else if flag == "--out" { f.out = path } else { f.source = path }
+        }
+    }
+    f
+}
+
+/// Options after `skills eval COMMAND`: each name in `allowed` ends in `…` for many values, `=` for one,
+/// or nothing for a switch.
+struct Options {
+    plain: Vec<str> = []
+    named: Map<str, Vec<str>> = Map.new()
+}
+
+fn options(a: Vec<str>, allowed: str) -> Options fails { Stop } {
+    let o = Options {}
+    let i: u64 = 2
+    while i < a.len() {
+        let word = if a[i] == "-j" { "--jobs" } else if a[i] == "-o" { "--out" } else { a[i].clone() }
+        i += 1
+        if !word.starts_with("--") {
+            o.plain.push(word)
+            continue
+        }
+        let name = word[2..word.len()].clone()
+        let kinds: Vec<str> = [k.clone() for k in allowed.split(" ")]
+        let values: Vec<str> = []
+        if kinds.contains("$name=") || kinds.contains("$name…") {
+            while i < a.len() && !a[i].starts_with("--") && (values.is_empty() || kinds.contains("$name…")) {
+                values.push(a[i].clone())
+                i += 1
+            }
+            if values.is_empty() { stop("$word needs a value")? }
+        } else if !kinds.contains(name) { stop("eval ${a[1]}: unknown option $word")? }
+        o.named.insert(name, values)
+    }
+    o
+}
+
+fn Options.all(o: Options, name: str) -> Vec<str> { o.named.lookup(name) ?? [] }
+
+fn Options.one(o: Options, name: str, otherwise: str) -> str {
+    let values = o.all(name)
+    if values.is_empty() { otherwise.clone() } else { values[0].clone() }
+}
+
+/// The value of an option that must be one of the words in `choices`.
+fn Options.choice(o: Options, name: str, choices: str) -> str fails { Stop } {
+    let value = o.one(name, "")
+    if value != "" && !choices.split(" ").contains(value) { stop("--$name must be one of: $choices")? }
+    value
+}
+
+fn Options.count(o: Options, name: str, otherwise: u64) -> u64 fails { Stop } {
+    let n = number(o.one(name, "$otherwise")) ?? 0
+    if n == 0 { stop("--$name needs a number above 0")? }
+    n
+}
+
+fn Options.pick(o: Options) -> Pick { Pick { only: o.all("only"), files: o.all("file"), tags: o.all("tag") } }
+
+const PICKS: str = "only… file… tag…"
+
+fn eval(a: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Stop } {
+    let kind = a[1].clone()
+    if kind == "list" {
+        let out = ""
+        for c in chosen(options(a, PICKS)?.pick())? { out.push("${pad(c.file, 10)} ${pad(c.id, 34)} ${pad(c.tier, 5)} ${pad(c.activation, 6)} ${first_chars(c.prompt, 70)}\n") }
+        say(out)?
+        return 0
+    }
+    if kind == "run" { return start(options(a, "$PICKS harness= model= effort= tier= activation= skills= repeat= jobs= label= keep-ws")?)? }
+    if kind == "report" || kind == "regrade" {
+        let o = options(a, "")?
+        if o.plain.len() > 1 { stop("eval $kind takes one run")? }
+        let dir = run_dir(if o.plain.is_empty() { "" } else { o.plain[0].clone() })?
+        if kind == "regrade" { regrade(dir)? }
+        say(report(dir)?)?
+        return 0
+    }
+    if kind == "compare" {
+        let o = options(a, "")?
+        if o.plain.len() != 2 { stop("eval compare takes a base run and a head run")? }
+        say(compare(run_dir(o.plain[0])?, run_dir(o.plain[1])?)?)?
+        return 0
+    }
+    if kind == "view" {
+        let o = options(a, "out=")?
+        let dirs: Vec<str> = []
+        for name in o.plain { dirs.push(run_dir(name)?) }
+        if dirs.is_empty() { dirs.push(run_dir("")?) }
+        let out = full(o.one("out", "${eval_dir()}/results/view.html"))
+        view(dirs, out)?
+        say("$out\n")?
+        return 0
+    }
+    if kind == "lint" {
+        let (errors, warnings) = lint(full(options(a, "skills=")?.one("skills", "${repo()}/skills")))?
+        for w in warnings { say("warn  $w\n")? }
+        for e in errors { say("ERROR $e\n")? }
+        say("${errors.len()} errors, ${warnings.len()} warnings\n")?
+        return if errors.is_empty() { 0 } else { 1 }
+    }
+    if kind == "new" {
+        let o = options(a, "base= ids strict")?
+        let (text, covered) = select(o.one("base", "HEAD"), o.named.contains("ids"))?
+        say(text)?
+        return if o.named.contains("strict") && !covered { 1 } else { 0 }
+    }
+    std.sys.Stdio.eprintln(EVAL_USAGE)
+    2
+}
+
+fn start(o: Options) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Stop } {
+    let harness = o.choice("harness", "claude pi")?
+    if harness == "" { harness = "claude" }
+    let f = RunFlags {
+        model: o.one("model", if harness == "claude" { "claude-opus-5-6" } else { "" }), harness, effort: o.one("effort", ""),
+        activation: o.choice("activation", "plain router preload minimal native")?, label: o.one("label", ""),
+        skills: real(full(o.one("skills", "${repo()}/skills"))), jobs: o.count("jobs", 4)?, keep: o.named.contains("keep-ws"),
+    }
+    let tier = o.choice("tier", "route task")?
+    let repeat = o.count("repeat", 1)?
+    let cases: Vec<Case> = []
+    for c in chosen(o.pick())? {
+        if tier != "" && c.tier != tier { continue }
+        if repeat == 1 { cases.push(c.clone()) } else { for i in 1..repeat + 1 { cases.push(Case { id: "${c.id}#$i", ..c.clone() }) } }
+    }
+    if cases.is_empty() { stop("no cases selected")? }
+    say(report(run(cases, f)?)?)?
+    0
+}

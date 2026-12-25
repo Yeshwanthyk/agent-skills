@@ -34,7 +34,7 @@ Git history is evidence. Files that change together in commits (`git log --name-
 
 ## 3. Redesign from first principles
 
-Design the fixes as if today's requirements had been known from the start ([redesign-from-first-principles](../yesh-router/references/principles/redesign-from-first-principles.md)). Look for the one fix behind several problems; it often looks nothing like them. Don't patch special cases one by one.
+Design the fixes as if today's requirements had been known from the start. Look for the one fix behind several problems; it often looks nothing like them. Don't patch special cases one by one.
 
 Test every fix, even one that looks cleaner, against three rules: pieces that change together end up together, pieces that don't aren't tied, and everything depends on what changes less. Write each fix above the problems it solves in the log.
 
@@ -49,7 +49,7 @@ If the user chose **Comments**:
 - Keep comments about something outside the code (`// the proxy drops websockets, so we poll`).
 - Remove workaround comments (`// wait 100ms because the cache isn't ready`) along with the workaround, once the redesign removes the cause.
 
-If the user chose **Tests**, do them last, because tests are the safety net for everything above ([test-behavior](../yesh-router/references/principles/test-behavior.md)):
+If the user chose **Tests**, do them last, because tests are the safety net for everything above:
 - Remove tests that repeat the implementation, and tests that can't fail.
 - Rewrite tests tied to internals so they check behavior.
 

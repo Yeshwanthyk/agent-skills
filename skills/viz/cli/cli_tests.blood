@@ -1,0 +1,164 @@
+/// Tests the CLI's rules, running the real parser where the parser decides.
+namespace viz_cli
+
+fn report_in(dir: str, text: str, evidence: str) -> Report needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop } {
+    save("$dir/evidence.txt", evidence)?
+    save("$dir/in.viz", text)?
+    check_refs("$dir/in.viz", dir)?
+}
+
+/// Checks `text` in a fresh folder that also holds `evidence.txt`.
+fn report(text: str, evidence: str) -> Report needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop, std.sys.IoError } {
+    let t = std.r#test.TempDir.with_prefix("viz")?
+    let r = try report_in(t.path(), text, evidence)
+    t.close_quiet()
+    r?
+}
+
+test "a citation may drift by five lines and no more" {
+    provide { std.sys.Host } {
+        let lines = std.text.join(["line_$n;" for n in 1..21], "\n")
+        let near = report("== graph W\na: A @evidence.txt:8\n  does: `line_3;` and `line_13;`\n", lines)?
+        assert !near.failed && !near.text.contains("warning:")
+        let far = report("== graph W\na: A @evidence.txt:8\n  does: `line_2;` and `line_14;`\n", lines)?
+        assert !far.failed
+        assert far.text.contains("missing fragment `line_2;`") && far.text.contains("missing fragment `line_14;`")
+        assert far.text.contains("node a (W): should be ?")
+    }
+}
+
+test "quotes and spaces do not matter in a fragment" {
+    provide { std.sys.Host } {
+        let r = report("== graph B\na: A @evidence.txt:1-2\n  does: `value = \"x\";`\n  note: `end;`\n", "value='x';\nend;\n")?
+        assert !r.failed && !r.text.contains("warning:")
+    }
+}
+
+test "a whole-file citation searches the file, and an unverified node is not told to be one" {
+    provide { std.sys.Host } {
+        let r = report("== graph W\n?a: A @evidence.txt\n  reads: `far;`\n  fails: `gone;`\n", "\n\n\n\n\n\n\n\nfar;\n")?
+        assert !r.failed
+        assert !r.text.contains("`far;`") && r.text.contains("missing fragment `gone;`") && !r.text.contains("should be ?")
+    }
+}
+
+test "every ref of a node or edge is checked, and a node is marked once" {
+    provide { std.sys.Host } {
+        let r = report("== graph X\na: A @evidence.txt:1\n  ref: no-a.txt:1\n  ref: no-b.txt:1\nb: B\na -> b\n  ref: no-c.txt:1\n", "existing\n")?
+        assert r.failed && r.text.contains("refs: 4 checked, 3 errors")
+        assert r.text.split("node a (X): should be ?").len() == 2
+        assert !r.text.contains("edge a -> b (X): should be ?")
+    }
+}
+
+test "ranges that are not in the file fail" {
+    provide { std.sys.Host } {
+        for cite in ["evidence.txt:1-3", "evidence.txt:0", "evidence.txt:2-1", "../evidence.txt:1"] {
+            assert report("== graph I\na: A @$cite\n", "one\ntwo\n")?.failed
+        }
+    }
+}
+
+test "a file that does not parse fails, and the commit in sub is not a citation" {
+    provide { std.sys.Host } {
+        assert report("sub @1a2b3c4\n== graph E\na: A\n", "")?.text.contains("refs: 0 checked")
+        let bad = report("== graph I\nnot a node or edge\n", "")?
+        assert bad.failed && bad.text.contains("line 2: not a node")
+    }
+}
+
+test "every view has one example" {
+    provide { std.sys.Host } {
+        for v in ["flow", "seq", "states", "ranked", "stack", "sankey", "timing", "gantt", "hist", "retries", "stock", "waits", "causes", "board", "tree", "diff"] {
+            let text = example(v)?
+            assert text.starts_with("== ") && !text.contains("\n== ") && !text.contains("<script")
+            assert view_of(text) == v
+        }
+        assert (try example("missing")).is_err()
+    }
+}
+
+test "help gives one part of the grammar, and lists the parts" {
+    provide { std.sys.Host } {
+        assert help("")?.contains("Coverage\n") && help("")?.contains("\nGantt")
+        let gantt = help("gantt")?
+        assert gantt.starts_with("## Gantt") && gantt.contains("critical path") && !gantt.contains("## Hist")
+        assert help("Drawing")?.starts_with("## Drawing theme")
+        assert (try help("missing")).is_err()
+    }
+}
+
+test "every view named in the quick start has its own help or a row in Views" {
+    provide { std.sys.Host } {
+        for t in ["timing", "gantt", "hist", "retries", "stock", "waits", "causes", "board", "sankey", "seq", "states", "trees"] {
+            assert help(t)?.starts_with("##")
+        }
+    }
+}
+
+test "a diagram from stdin is named after its title or first section" {
+    assert name_of("title Save, then go!\n== graph Other\n") == "save-then-go"
+    assert name_of("== graph Retry path (v2)\na: A\n") == "retry-path-v2"
+    assert name_of("== graph \n") == "stdin" && name_of("== graph ../../etc\n") == "etc"
+}
+
+/// Measures a page whose body is `html`.
+fn measured(html: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Stop, std.sys.IoError } {
+    let t = std.r#test.TempDir.with_prefix("viz")?
+    let path = "${t.path()}/p.html"
+    let r = try { save(path, "<!doctype html><body style=margin:0>$html")?; measure(path)? }
+    t.close_quiet()
+    r?
+}
+
+test "measuring a page finds overlaps, clipped text, scrolling and script errors" {
+    provide { std.sys.Host } {
+        let box = "position:absolute;white-space:nowrap;height:20px"
+        let page = "<div class=vz-flow style=overflow:auto;height:300px><div class=vz-stage style=position:relative;width:900px;height:300px><div class=vz-box style=\"$box;left:0;width:90px\">one</div><div class=vz-box style=\"$box;left:50px;width:90px\">two</div><div class=vz-box style=\"$box;left:200px;width:20px;overflow:hidden\">far too long</div></div></div>"
+        assert measured(page)? == "height 300\n172px is off to the right and needs scrolling\n\"one\" overlaps \"two\"\ntext runs out of \"far too long\""
+        assert measured("<script>throw new Error('boom')</script>")?.contains("boom")
+    }
+}
+
+test "a page carries the data once, with a closing tag inside it escaped" {
+    let p = page("== graph A\na: </script> b\n", "CODE", "")
+    assert p.contains("<script>CODE</script>") && p.contains("a: <\\/script> b")
+}
+
+test "an exported image drops the page heading only" {
+    assert static_source("title T\nsub s\n== graph title x\ntitle: node\n") == "theme paper\n== graph title x\ntitle: node\n"
+}
+
+test "places parse with and without lines" {
+    assert place("a/b.ts:3-9") == Place { path: "a/b.ts", lines: .Some((3, 9)) }
+    assert place("a/b.ts:3") == Place { path: "a/b.ts", lines: .Some((3, 3)) }
+    assert place("a:b") == Place { path: "a:b", lines: .None }
+}
+
+test "an unchanged call hides its children" {
+    let json = r#"{"from":"a","to":"","trees":[{"tree":{"label":"f","file":"s/x.ts","line":1,"endLine":4,"status":"same","children":[
+        {"label":"g","file":"s/y.ts","line":2,"status":"added"},{"label":"h","file":"s/z.ts","line":3,"children":[{"label":"i"}]}]}}]}"#
+    assert call_section(json, "diff", [])? == "base s/\n== diff a..worktree\n  f @x.ts:1-4\n+   g @y.ts:2\n    h @z.ts:3  # 1 unchanged calls hidden"
+}
+
+test "the shipped good and bad files give the reports they were written for" {
+    provide { std.sys.Host } {
+        let root = "../../.."
+        let good = check_refs("../scripts/test/refs-good.viz", root)?
+        assert !good.failed && good.text.contains("refs: 6 checked, 0 errors, 0 fragment warnings")
+        let bad = check_refs("../scripts/test/refs-bad.viz", root)?
+        assert bad.failed && bad.text.contains("2 errors") && bad.text.contains("line 999999 beyond file length")
+        assert bad.text.contains("file missing") && bad.text.contains("node bad_line (Broken): should be ?")
+        assert !bad.text.contains("node missing (Broken): should be ?")
+    }
+}
+
+test "the quick start in SKILL.md parses" {
+    provide { std.sys.Host } {
+        let md = read("../SKILL.md")?
+        let .Some((_, rest)) = cut(md, "```text\n") else { assert false; return }
+        let .Some((body, _)) = cut(rest, "```") else { assert false; return }
+        save("/tmp/viz/quick-start.viz", body)?
+        assert run("node", [skill("scripts/parse.cjs"), "check", "/tmp/viz/quick-start.viz"])?.stdout.contains("4 nodes, 3 edges, 2 paths")
+    }
+}

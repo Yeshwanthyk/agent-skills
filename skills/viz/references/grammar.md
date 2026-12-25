@@ -59,9 +59,11 @@ pay -> api: ok
 api > pay > api | charge | 686 of the 840 ms are spent waiting on the charge.
 ```
 
-**States in `seq`:** `state: idle` under a node is its starting state, and `sets: api=*charging, pay=+captured` under an edge sets states after that message. Each state draws as a pill where it starts and a bar on the lifeline until the next change, so a long wait shows as a long bar. A prefix sets the tone: `+` done, `!` failed, `*` or `~` in progress, `?` unknown. While replaying, the pills of the current message light and later ones fade.
+### Seq states
 
-**Sankey** (`view: sankey`):
+`state: idle` under a node is its starting state, and `sets: api=*charging, pay=+captured` under an edge sets states after that message. Each state draws as a pill where it starts and a bar on the lifeline until the next change, so a long wait shows as a long bar. A prefix sets the tone: `+` done, `!` failed, `*` or `~` in progress, `?` unknown. While replaying, the pills of the current message light and later ones fade.
+
+### Sankey
 
 ```text
 == graph Where checkout requests go
@@ -76,7 +78,9 @@ w2: web =| blocked
   weight: 300
 ```
 
-**Statecharts** (`view: states`; groups also work in `flow`):
+### States and groups
+
+Groups also work in `flow`.
 
 ```text
 == graph What happens to a print job
@@ -99,7 +103,9 @@ group end
 - `group id: Label` at column 0 opens a box around the nodes that follow, until the next `group` or `group end`. A group must hold a node. Hovering its header lights the paths through it; clicking lists its states and paths.
 - A `!` node is drawn red, and the legend adds "breaks a rule" when tones are present.
 
-**Before and after on one layout:** mark nodes and paths `+` and `-` (`-before: api > direct > db => user`, `+hit: api > cache => user`). The graph gets a before | both | after toggle.
+### Before and after
+
+Mark nodes and paths `+` and `-` (`-before: api > direct > db => user`, `+hit: api > cache => user`). The graph gets a before | both | after toggle.
 
 ## Drawing theme and story detail
 
@@ -160,7 +166,3 @@ Time, volume and progress charts have their own grammar: [charts.md](charts.md).
 ## Planned views
 
 - **Permission matrix**: roles × actions, each cell allowed, denied or conditional, and why. Not built yet; use `== cover` with `columns:`.
-
-## Versioning
-
-The CDN URL in [`SKILL.md`](../SKILL.md), `scripts/viz.py` and `meat-review/scripts/meat_review.py` pins viz.js to a commit SHA. jsDelivr caches it permanently, and a tag would not do: jsDelivr strips a leading `v` from tag names. To ship a renderer change: commit and push viz.js, then update every pinned URL to that commit's SHA in a second commit. Old pages keep their own pin, so a grammar change only has to keep the examples and the skills that emit blocks working.

@@ -1,0 +1,232 @@
+/// Reads error traces in TLC's format, which everystate prints, and narrates them one step at a time.
+namespace tla_chart
+
+pub struct Var { pub name: str, pub value: Value }
+
+pub struct State { pub action: str, pub args: str = "", pub vars: Vec<Var> = [] }
+
+/// `back` is the 1-based state the last step returns to, for a trace that repeats forever.
+pub struct Trace { pub states: Vec<State> = [], pub back: Option<u64> = .None }
+
+fn after(line: str, prefix: str) -> Option<str> {
+    if line.starts_with(prefix) { .Some(line[prefix.len()..line.len()].clone()) } else { .None }
+}
+
+/// The digits a text starts with, and the rest.
+fn leading(text: str) -> Option<(u64, str)> {
+    let bytes = std.bytes.of_str(text)
+    let n: u64 = 0
+    while n < bytes.len() && is_digit(bytes[n]) { n += 1 }
+    try { .Some((std.text.parse_u64(text[0..n])?, text[n..text.len()].clone())) } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+}
+
+/// `name = value`, with or without a leading `/\`.
+pub fn binding(line: str) -> Option<(str, str)> {
+    let s = after(line, "/\\ ") ?? line.clone()
+    let bytes = std.bytes.of_str(s)
+    let n: u64 = 0
+    while n < bytes.len() && is_word(bytes[n]) { n += 1 }
+    if n == 0 || !bytes[n..bytes.len()].starts_with(std.bytes.of_str(" = ")) { return .None }
+    .Some((s[0..n].clone(), s[n + 3..s.len()].clone()))
+}
+
+/// Name and arguments of `<Press(t1) line 16, …>`.
+fn action_of(head: str) -> Option<(str, str)> {
+    let .Some(s) = after(head, "<") else { return .None }
+    let bytes = std.bytes.of_str(s)
+    let n: u64 = 0
+    while n < bytes.len() && (is_word(bytes[n]) || bytes[n] == '!') { n += 1 }
+    if n == 0 { return .None }
+    let name = s[0..n].clone()
+    let rest = s[n..s.len()].clone()
+    if rest.starts_with(" line ") || rest.starts_with(">") { return .Some((name, "")) }
+    if !rest.starts_with("(") { return .None }
+    let end = cut(rest, ") line ") ?? cut(rest, ")>") ?? cut(rest, ")") ?? return .None
+    .Some((name, end.0[1..end.0.len()].clone()))
+}
+
+fn flush(mut t: Trace, open: bool, mut name: str, mut value: str) {
+    if open && !name.is_empty() && !t.states.is_empty() {
+        let last = t.states.len() - 1
+        t.states[last].vars.push(Var { name: name.clone(), value: parse_value(value) })
+    }
+    name = ""
+    value = ""
+}
+
+pub fn parse_trace(out: str) -> Trace {
+    let t = Trace {}
+    let open = false
+    let name = ""
+    let text = ""
+    for line in out.split("\n") {
+        let numbered: Option<(u64, str)> = if after(line, "State ") is .Some(r) { leading(r) } else { .None }
+        let head: Option<str> = if numbered is .Some(n) { after(n.1, ": ") } else { .None }
+        let back = after(head ?? line.clone(), "Back to state")
+        if back is .Some(b) {
+            if leading((after(b, ":") ?? b).trim()) is .Some(target) {
+                flush(mut t, open, mut name, mut text)
+                open = false
+                let to = target.0
+                t.back = .Some(to)
+                if to > 0 && to <= t.states.len() {
+                    let act = action_of((after(target.1, ":") ?? "").trim()) ?? ("back", "")
+                    let vars = [Var { name: v.name.clone(), value: v.value.clone() } for v in t.states[to - 1].vars]
+                    t.states.push(State { action: act.0.clone(), args: act.1.clone(), vars })
+                }
+                continue
+            }
+        }
+        if head is .Some(h) {
+            flush(mut t, open, mut name, mut text)
+            let what = h.trim().clone()
+            if what == "Stuttering" && !t.states.is_empty() {
+                t.back = .Some(t.states.len())
+                open = false
+                continue
+            }
+            open = true
+            if what.contains("Initial predicate") {
+                t.states.push(State { action: "init" })
+            } else {
+                let act = action_of(what) ?? (what, "")
+                t.states.push(State { action: act.0.clone(), args: act.1.clone() })
+            }
+            continue
+        }
+        if !open { continue }
+        if binding(line) is .Some(b) {
+            flush(mut t, open, mut name, mut text)
+            name = b.0.clone()
+            text = b.1.clone()
+        } else if line.trim().is_empty() {
+            flush(mut t, open, mut name, mut text)
+            open = false
+        } else if !name.is_empty() {
+            text.push(" ${line.trim()}")
+        }
+    }
+    flush(mut t, open, mut name, mut text)
+    t
+}
+
+/// The rule an error message names, "deadlock", or `.None`.
+pub fn violated(out: str) -> Option<str> {
+    for line in out.split("\n") {
+        for kind in ["Error: Invariant ", "Error: Action property ", "Error: Temporal property "] {
+            if after(line, kind) is .Some(rest) {
+                let named = cut(rest, " ") ?? continue
+                if named.1.starts_with("is violated") || named.1.starts_with("was violated") { return .Some(named.0.clone()) }
+            }
+        }
+    }
+    if out.contains("Temporal properties were violated") { return .Some("a temporal property") }
+    if out.contains("Deadlock reached") { return .Some(DEADLOCK) }
+    if out.contains("Error: Assert") || out.contains("Error: The first argument of Assert") { return .Some("assert") }
+    .None
+}
+
+/// Where each actor is on the chart. A chart variable that is not a function has one actor, `user`.
+pub struct Place { pub actor: str, pub node: str }
+
+pub fn chart_var(names: [str], chart: str) -> str {
+    for n in names { if n == chart { return n.clone() } }
+    for n in names { if n.ends_with("_$chart") { return n.clone() } }
+    ""
+}
+
+pub fn places(v: Value) -> Vec<Place> {
+    match v {
+        .Rec { fields } => [Place { actor: key_text(f.key), node: key_text(f.value) } for f in fields]
+        _ => [Place { actor: "user", node: key_text(v) }]
+    }
+}
+
+pub fn at_node(all: [Place], actor: str) -> Option<str> {
+    for p in all { if p.actor == actor { return .Some(p.node.clone()) } }
+    .None
+}
+
+fn names_of(states: [State]) -> Vec<str> { if states.is_empty() { [] } else { [v.name.clone() for v in states[0].vars] } }
+
+fn where_in(s: State, cv: str) -> Vec<Place> {
+    for v in s.vars { if v.name == cv { return places(v.value) } }
+    []
+}
+
+pub struct Step { pub actor: str, pub action: str, pub src: Option<str>, pub dst: Option<str>, pub changed: Vec<str> }
+
+/// What differs between two values of one variable, by key when both are functions.
+fn changes(name: str, old: Value, new: Value) -> Vec<str> {
+    if canon(old) == canon(new) { return [] }
+    if new is .Rec { fields: after_ } && old is .Rec { fields: before } {
+        let out: Vec<str> = []
+        for f in after_ {
+            let key = key_text(f.key)
+            let now = show(f.value)
+            let same = false
+            for b in before { if key_text(b.key) == key && canon(b.value) == canon(f.value) { same = true } }
+            if !same { out.push("$name[$key] = $now") }
+        }
+        return out
+    }
+    ["$name = ${show(new)}"]
+}
+
+/// Per step: who moved, what it did, which node it left and reached, and what else changed.
+pub fn walk(states: [State], chart: str) -> Vec<Step> {
+    let cv = chart_var(names_of(states), chart)
+    let prefix = if cv.len() > chart.len() { cv[0..cv.len() - chart.len()].clone() } else { "" }
+    let out: Vec<Step> = []
+    for i in 1..states.len() {
+        let before = where_in(states[i - 1], cv)
+        let now = where_in(states[i], cv)
+        let actor = states[i].args.replace("\"", "")
+        for p in now {
+            if at_node(before, p.actor) != .Some(p.node.clone()) {
+                actor = p.actor.clone()
+                break
+            }
+        }
+        if actor.is_empty() { actor = "-" }
+        let changed: Vec<str> = []
+        for v in states[i].vars {
+            if v.name == cv { continue }
+            let name = after(v.name, prefix) ?? v.name.clone()
+            for old in states[i - 1].vars { if old.name == v.name { for c in changes(name, old.value, v.value) { changed.push(c.clone()) } } }
+        }
+        let action = after(states[i].action, prefix) ?? states[i].action.clone()
+        out.push(Step { src: at_node(before, actor), dst: at_node(now, actor), actor, action, changed })
+    }
+    out
+}
+
+/// The nodes one actor visits, without repeats in a row.
+pub fn visited(states: [State], chart: str, actor: str) -> Vec<str> {
+    let cv = chart_var(names_of(states), chart)
+    let out: Vec<str> = []
+    for s in states {
+        if at_node(where_in(s, cv), actor) is .Some(n) { if out.is_empty() || out[out.len() - 1] != n { out.push(n) } }
+    }
+    out
+}
+
+pub fn story_of(steps: [Step], back: Option<u64>, indent: str) -> str {
+    let lines: Vec<str> = []
+    let i: u64 = 0
+    for s in steps {
+        i += 1
+        let dst = s.dst ?? "None"
+        let move_ = if s.src == s.dst { "stays on $dst" } else { "${s.src ?? "None"} -> $dst" }
+        let extra = if s.changed.is_empty() { "" } else { "   (${std.text.join(s.changed, "; ")})" }
+        lines.push("$indent$i. ${s.actor} ${s.action}: $move_$extra")
+    }
+    if back is .Some(b) {
+        if b == steps.len() + 1 { lines.push("$indent... the final state repeats forever (stuttering)") }
+        else if b > 0 && b <= steps.len() { lines.push("$indent... and from there the last ${steps.len() + 1 - b} steps repeat forever") }
+    }
+    std.text.join(lines, "\n")
+}

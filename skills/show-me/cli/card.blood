@@ -1,0 +1,141 @@
+/// Any other card: an HTML fragment, checked for the house style, with JSON examples filled from their files.
+namespace pr_cards
+
+fn blank(b: u8) -> bool { b == ' ' || b == '\n' || b == '\t' || b == '\r' }
+
+/// Where the value of attribute `name` starts, for each `name =` in `low`.
+fn values(low: str, name: str) -> Vec<u64> {
+    let b = std.bytes.of_str(low)
+    let out: Vec<u64> = []
+    let from: u64 = 0
+    while (try low.find_from(name, from)) is .Ok(at) {
+        let i = at + name.len()
+        from = i
+        while i < b.len() && blank(b[i]) { i += 1 }
+        if i < b.len() && b[i] == '=' {
+            i += 1
+            while i < b.len() && (blank(b[i]) || b[i] == '"' || b[i] == '\'') { i += 1 }
+            out.push(i)
+        }
+    }
+    out
+}
+
+/// What the fragment carries that a card may not, if anything.
+fn forbidden(frag: str) -> Option<str> {
+    let low = std.text.ascii_lower_str(frag)
+    if low.contains("<script") { return .Some("a script") }
+    if low.contains("<style") { return .Some("its own CSS") }
+    if low.contains("<link") { return .Some("a stylesheet link") }
+    for gap in [" style", "\tstyle", "\nstyle", "\rstyle"] {
+        if !values(low, gap).is_empty() { return .Some("an inline style") }
+    }
+    for name in ["src", "href"] {
+        for at in values(low, name) {
+            let url = low[at..low.len()]
+            if url.starts_with("http:") || url.starts_with("https:") { return .Some("a remote URL") }
+        }
+    }
+    .None
+}
+
+/// The value on one line, spaced as `{ "a": 1 }` and `[1, 2]`.
+fn one_line(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    let at = c
+    match c.kind()? {
+        .Object => {
+            let parts: Vec<str> = []
+            while at.next_field()? is .Some(f) { parts.push("${std.json.encode(f.key_str()?)}: ${one_line(f.value)?}") }
+            if parts.is_empty() { "{}" } else { "{ ${std.text.join(parts, ", ")} }" }
+        }
+        .Array => {
+            let parts: Vec<str> = []
+            while at.next_elem()? is .Some(e) { parts.push(one_line(e)?) }
+            "[${std.text.join(parts, ", ")}]"
+        }
+        .Str => std.json.encode(c.as_str()?)
+        _ => std.text.from_utf8_lossy(c.raw()?)
+    }
+}
+
+fn nests(c: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let k = c.kind()?
+    k == .Object || k == .Array
+}
+
+/// Indents by two, keeping an object or array of plain values on one line when it fits in 80 columns.
+fn pretty(c: std.json.Cursor, indent: u64) -> str fails { std.json.Bad } {
+    if !nests(c)? { return one_line(c)? }
+    let object = c.kind()? == .Object
+    let deep = false
+    let parts: Vec<str> = []
+    let at = c
+    if object {
+        while at.next_field()? is .Some(f) {
+            deep = deep || nests(f.value)?
+            parts.push("${std.json.encode(f.key_str()?)}: ${pretty(f.value, indent + 2)?}")
+        }
+    } else {
+        while at.next_elem()? is .Some(e) {
+            deep = deep || nests(e)?
+            parts.push(pretty(e, indent + 2)?)
+        }
+    }
+    let line = one_line(c)?
+    if !deep && indent + line.char_count() <= 80 { return line }
+    let pad = " ".repeat(indent)
+    let inner = std.text.join(parts, ",\n$pad  ")
+    if object { "{\n$pad  $inner\n$pad}" } else { "[\n$pad  $inner\n$pad]" }
+}
+
+/// Wraps each token of already-laid-out JSON in its colour class.
+fn colour(text: str) -> str {
+    let b = std.bytes.of_str(text)
+    let out = ""
+    let i: u64 = 0
+    while i < b.len() {
+        let start = i
+        if b[i] == '"' {
+            i += 1
+            while b[i] != '"' { i += if b[i] == '\\' { 2 } else { 1 } }
+            i += 1
+            let class = if i < b.len() && b[i] == ':' { "k" } else { "s" }
+            out.push("<span class=$class>${esc(text[start..i].clone())}</span>")
+            continue
+        }
+        let plain = one_of(b[i], "{}[],: \n")
+        while i < b.len() && b[i] != '"' && one_of(b[i], "{}[],: \n") == plain { i += 1 }
+        let piece = text[start..i]
+        if plain { out.push(piece) } else { out.push("<span class=v>$piece</span>") }
+    }
+    out
+}
+
+fn one_of(b: u8, set: str) -> bool {
+    for c in std.bytes.of_str(set) { if c == b { return true } }
+    false
+}
+
+/// Fills `<pre data-json="dump.json"></pre>` from the file, which is relative to the fragment's folder.
+pub fn card(src: str, path: str) -> str needs { std.sys.Fs } fails { Stop } {
+    if forbidden(src) is .Some(what) { stop("$path: a card may not carry $what; every card uses pr-cards.css only")? }
+    let dir = std.path.parent(path) ?? ""
+    let out = ""
+    let parts = src.split("<pre data-json=\"")
+    for i in 0..parts.len() {
+        if i == 0 {
+            out.push(parts[0])
+            continue
+        }
+        let .Some(p) = cut(parts[i], "\"></pre>") else {
+            fail Stop { msg: "$path: write the JSON example as <pre data-json=\"file.json\"></pre>" }
+        }
+        let name = p.0.clone()
+        let file = if dir.is_empty() || name.starts_with("/") { name } else { "$dir/$name" }
+        let json = read(file)?
+        let bytes = std.bytes.of_str(json)
+        let text = try { pretty(std.json.Cursor.new(bytes), 0)? } catch { bad => { fail Stop { msg: "$file: ${bad.format_in(bytes)}" } } }
+        out.push("<pre>${colour(text)}</pre>${p.1}")
+    }
+    out
+}

@@ -1,0 +1,98 @@
+/// The eval cases in `eval/cases/*.toml`: reading, checking and choosing them.
+namespace skills_tool
+
+pub struct Case {
+    pub id: str
+    pub file: str
+    pub prompt: str
+    pub fixture: str = "orders"
+    pub activation: str = "plain"
+    pub tier: str = "route"
+    pub tags: Vec<str> = []
+    pub expect: std.json.Value
+    /// The whole entry with its keys sorted, for telling whether a case changed.
+    pub canon: str = ""
+}
+
+const CASE_KEYS: str = "activation expect fixture id notes prompt tags tier"
+
+/// Which cases to use; an empty list accepts all.
+pub struct Pick {
+    pub only: Vec<str> = []
+    pub files: Vec<str> = []
+    pub tags: Vec<str> = []
+}
+
+pub fn words(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in elements(v) { if item.as_str() is .Some(s) { out.push(s.clone()) } }
+    out
+}
+
+fn names_of(keys: buf<str>) -> Vec<str> { [keys[i].clone() for i in 0..keys.len()] }
+
+/// The keys of an object, in the order written.
+pub fn keys_of(v: std.json.Value) -> Vec<str> { if v is .Object { keys, .. } { names_of(keys) } else { [] } }
+
+fn canonical(v: std.json.Value) -> str {
+    match v {
+        .Object { keys, .. } => {
+            let names = names_of(keys)
+            names.sort()
+            let fields: Vec<str> = ["${std.json.encode(k)}:${canonical(field(v, k))}" for k in names]
+            "{${joined(fields, ",")}}"
+        }
+        .List { .. } => {
+            let parts: Vec<str> = [canonical(i) for i in elements(v)]
+            "[${joined(parts, ",")}]"
+        }
+        _ => v.encode()
+    }
+}
+
+pub fn eval_dir() -> str needs { std.sys.Env } { "${repo()}/eval" }
+
+/// The cases in one file's text.
+pub fn cases_in(name: str, text: str) -> Vec<Case> fails { Stop } {
+    let out: Vec<Case> = []
+    for raw in toml_tables("$name.toml", text, "case")? { out.push(case_of(name, raw)?) }
+    out
+}
+
+fn case_of(file: str, raw: std.json.Value) -> Case fails { Stop } {
+    let c = Case { id: text_at(raw, "id"), file: file.clone(), prompt: text_at(raw, "prompt"), expect: field(raw, "expect"), canon: canonical(raw) }
+    let at = "$file.toml: case ${c.id}"
+    for k in keys_of(raw) {
+        if !CASE_KEYS.split(" ").contains(k) { fail Stop { msg: "$at: unknown key $k" } }
+        if k == "activation" { c.activation = text_at(raw, k) } else if k == "fixture" { c.fixture = text_at(raw, k) } else if k == "tier" { c.tier = text_at(raw, k) } else if k == "tags" { c.tags = words(field(raw, k)) }
+    }
+    if c.id == "" || c.prompt == "" { fail Stop { msg: "$at: needs an id and a prompt" } }
+    if c.tier != "route" && c.tier != "task" { fail Stop { msg: "$at: tier must be route or task" } }
+    try { check_expect(c.expect)? } catch { Stop { msg } => { fail Stop { msg: "$at: $msg" } } }
+    c
+}
+
+/// Every case in the checkout, in file order; ids must be unique.
+pub fn all_cases() -> Vec<Case> needs { std.sys.Env, std.sys.Fs } fails { Stop } {
+    let out: Vec<Case> = []
+    let seen: Set<str> = Set.new()
+    let dir = "${eval_dir()}/cases"
+    for name in names_in(dir) {
+        if !name.ends_with(".toml") { continue }
+        for c in cases_in(stem(name), read("$dir/$name")?)? {
+            if !seen.insert(c.id.clone()) { fail Stop { msg: "duplicate case id ${c.id}" } }
+            out.push(c.clone())
+        }
+    }
+    out
+}
+
+fn Pick.takes(p: Pick, c: Case) -> bool {
+    let tagged = p.tags.is_empty()
+    for t in c.tags { if p.tags.contains(t) { tagged = true } }
+    tagged && (p.only.is_empty() || p.only.contains(c.id)) && (p.files.is_empty() || p.files.contains(c.file))
+}
+
+pub fn chosen(p: Pick) -> Vec<Case> needs { std.sys.Env, std.sys.Fs } fails { Stop } {
+    [c.clone() for c in all_cases()? if p.takes(c)]
+}

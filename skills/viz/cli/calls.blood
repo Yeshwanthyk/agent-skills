@@ -1,0 +1,84 @@
+/// Turns calldiff's JSON into a compact `== diff` or `== tree` section.
+namespace viz_cli
+
+@derive(std.Json)
+pub struct Call {
+    pub key: str = "",
+    pub label: str = "",
+    pub status: str = "same",
+    pub file: str = "",
+    pub line: u64 = 0,
+    @std.Json(rename: "endLine") pub end_line: u64 = 0,
+    pub children: Vec<Call> = [],
+}
+
+@derive(std.Json)
+struct Tree { tree: Call }
+
+@derive(std.Json)
+struct Calls { from: str = "", to: str = "", trees: Vec<Tree> = [] }
+
+/// Narrows `base` to the folders it shares with every file under `c`.
+fn share(c: Call, mut base: Option<Vec<str>>) {
+    if !c.file.is_empty() {
+        let dirs = c.file.split("/")
+        dirs.pop() ?? ""
+        if base is .Some(b) {
+            let n: u64 = 0
+            while n < b.len() && n < dirs.len() && b[n] == dirs[n] { n += 1 }
+            base = .Some(b.slice(0, n))
+        } else { base = .Some(dirs) }
+    }
+    for k in c.children { share(k, mut base) }
+}
+
+fn changed(c: Call) -> bool {
+    if c.status != "same" { return true }
+    for k in c.children { if changed(k) { return true } }
+    false
+}
+
+/// Writes a call and its children. In a diff, an unchanged subtree collapses to its root.
+fn emit(c: Call, depth: u64, base: str, diff: bool, mut out: str) {
+    if diff {
+        out.push(match c.status { "added" => "+ ", "removed" => "- ", "changed" | "modified" => "~ ", _ => "  " })
+    }
+    for _ in 0..depth { out.push("  ") }
+    out.push(if c.label.is_empty() { c.key } else { c.label })
+    if !c.file.is_empty() {
+        let f = if c.file.starts_with(base) { c.file[base.len()..c.file.len()].clone() } else { c.file.clone() }
+        out.push(" @$f:${c.line}")
+        if c.end_line > 0 && c.end_line != c.line { out.push("-${c.end_line}") }
+    }
+    if diff && !changed(c) {
+        if !c.children.is_empty() { out.push("  # ${c.children.len()} unchanged calls hidden") }
+        out.push("\n")
+        return
+    }
+    out.push("\n")
+    for k in c.children { emit(k, depth + 1, base, diff, mut out) }
+}
+
+/// The section for calldiff's JSON output.
+pub fn call_section(json: str, sub: str, args: [str]) -> str fails { Stop } {
+    let data = try { std.json.decode<Calls>(json)? } catch { std.json.Bad { .. } => { fail Stop { msg: "calldiff: unexpected output" } } }
+    let shared: Option<Vec<str>> = .None
+    for t in data.trees { share(t.tree, mut shared) }
+    let base = ""
+    if shared is .Some(b) { if !b.is_empty() { base = "${std.text.join(b, "/")}/" } }
+    let out = if base.is_empty() { "" } else { "base $base\n" }
+    let diff = sub == "diff"
+    if diff { out.push("== diff ${data.from}..${if data.to.is_empty() { "worktree" } else { data.to }}\n") }
+    else { out.push("== tree ${if args.is_empty() { "calls" } else { args[0] }}\n") }
+    for t in data.trees { if !diff || changed(t.tree) { emit(t.tree, 0, base, diff, mut out) } }
+    out.trim_end().clone()
+}
+
+pub fn calls(sub: str, args: [str]) -> str needs { std.sys.Process } fails { Stop } {
+    let argv: Vec<str> = [sub.clone()]
+    for a in args { argv.push(a.clone()) }
+    for a in ["--locs", "--format", "json"] { argv.push(a.clone()) }
+    let r = run("calldiff", argv)?
+    if !ok(r) { stop(if r.stderr.is_empty() { r.stdout } else { r.stderr })? }
+    call_section(r.stdout, sub, args)?
+}

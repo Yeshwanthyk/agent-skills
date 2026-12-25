@@ -8,10 +8,10 @@ prompt = "profiles/bench.prof.txt is a profile I captured from bench.py. Tell me
 expect = { methods = ["diagnose"], no_edits = true }
 
 [[case]]
-id = "cov-figure-it-out"
+id = "cov-large-refactor"
 activation = "router"
 prompt = "Big one: replace the dict-based orders throughout this repo with a typed Order model, keeping every behaviour identical. Work out how to approach it."
-expect = { any_method = ["figure-it-out", "plan", "orchestrate"] }
+expect = { any_method = ["plan", "architect", "untangle", "swarm"] }
 notes = "Several methods are defensible; this records which one wins."
 
 [[case]]

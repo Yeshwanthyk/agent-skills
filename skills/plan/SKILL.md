@@ -15,8 +15,8 @@ State the outcome, scope and tradeoffs. Ground the contract and owners in curren
 Order changes by real prerequisites. For each, name the behavior, files and symbols, dependencies, risk and proof. Identify who owns shared state and which copies are derived. Cite budgets and thresholds or mark them undecided.
 
 - Separate [behavior changes from refactoring](references/change-shape.md) when they need different checks.
-- For sweeps, stacks or replay, [sequence verifiable units](../yesh-router/references/principles/sequence-verifiable-units.md) and identify what must rerun. Use the [program template](references/program-template.md) for phased or multi-owner work.
-- For replacements or persistent format changes, [migrate callers](../yesh-router/references/principles/migrate-callers.md). Cover compatibility, rollout, observability and rollback where they affect delivery.
+- For sweeps, stacks or replay, end each unit in a checkable state and identify what must rerun. Use the [program template](references/program-template.md) for phased or multi-owner work.
+- For replacements or persistent format changes, migrate the callers and delete the old path once nothing needs it. Cover compatibility, rollout, observability and rollback where they affect delivery.
 
 ## Verification matrix
 

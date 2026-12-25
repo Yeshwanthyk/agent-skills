@@ -1,0 +1,345 @@
+/// Reads the statechart drawn before modeling and writes it back marked with what the model does.
+namespace tla_chart
+
+pub struct Node { pub id: str, pub line: u64, pub state: str = "", pub fails: str = "" }
+
+/// A named path. `line` is where it is drawn.
+pub struct Story { pub name: str, pub ids: Vec<str>, pub line: u64 }
+
+pub struct Chart {
+    pub lines: Vec<str> = [],
+    pub nodes: Vec<Node> = [],
+    pub stories: Vec<Story> = [],
+    pub edges: Vec<(str, str)> = [],
+    pub starts: Vec<str> = [],
+}
+
+pub fn node_named(nodes: [Node], id: str) -> Option<u64> {
+    for i in 0..nodes.len() { if nodes[i].id == id { return .Some(i) } }
+    .None
+}
+
+fn is_mark(b: u8) -> bool { b == '+' || b == '-' || b == '~' || b == '!' || b == '*' || b == '?' }
+
+/// Moves past an id at `at`; a `-` that starts an arrow is not part of it.
+fn ident(text: str, mut at: u64) -> str {
+    let b = std.bytes.of_str(text)
+    let from = at
+    while at < b.len() && (is_word(b[at]) || b[at] == '.' || b[at] == '$' || b[at] == '-') {
+        if b[at] == '-' && at + 1 < b.len() && b[at + 1] == '>' { break }
+        at += 1
+    }
+    text[from..at].clone()
+}
+
+fn spaces(text: str, mut at: u64) {
+    let b = std.bytes.of_str(text)
+    while at < b.len() && (b[at] == ' ' || b[at] == '\t') { at += 1 }
+}
+
+fn next_is(text: str, mut at: u64, token: str) -> bool {
+    if !text[at..text.len()].starts_with(token) { return false }
+    at += token.len()
+    true
+}
+
+/// Ids joined by `sep`, or none when the text at `at` is not one.
+fn id_list(text: str, mut at: u64, sep: str) -> Vec<str> {
+    let out: Vec<str> = []
+    loop {
+        let id = ident(text, mut at)
+        if id.is_empty() { return [] }
+        out.push(id)
+        let end = at
+        spaces(text, mut at)
+        if !next_is(text, mut at, sep) {
+            at = end
+            return out
+        }
+        spaces(text, mut at)
+    }
+}
+
+fn draw(mut c: Chart, a: str, b: str) { if !drawn(c, a, b) { c.edges.push((a.clone(), b.clone())) } }
+
+fn drawn(c: Chart, a: str, b: str) -> bool {
+    for e in c.edges { if e.0 == a && e.1 == b { return true } }
+    false
+}
+
+/// `a, b -> c, d: label` or `[*] -> a`.
+fn read_edge(mut c: Chart, t: str) -> bool {
+    let at: u64 = 0
+    let start_ = next_is(t, mut at, "[*]")
+    let from: Vec<str> = if start_ { [] } else { id_list(t, mut at, ",") }
+    if !start_ && from.is_empty() { return false }
+    spaces(t, mut at)
+    if !next_is(t, mut at, "->") && !next_is(t, mut at, "~>") { return false }
+    spaces(t, mut at)
+    let to = id_list(t, mut at, ",")
+    spaces(t, mut at)
+    if to.is_empty() || (at < t.len() && !next_is(t, mut at, ":")) { return false }
+    for x in to {
+        if start_ && !one_of(c.starts, x) { c.starts.push(x.clone()) }
+        for s in from { draw(mut c, s, x) }
+    }
+    true
+}
+
+/// `mark name: a > b => c | actor | note`. A named one with an ending arrow is a story.
+fn read_path(mut c: Chart, t: str, line: u64) -> bool {
+    let at: u64 = if is_mark(std.bytes.of_str(t)[0]) { 1 } else { 0 }
+    let name = ""
+    let look_ = at
+    let first = ident(t, mut look_)
+    if !first.is_empty() && next_is(t, mut look_, ": ") {
+        name = first
+        at = look_
+        spaces(t, mut at)
+    }
+    let ids = id_list(t, mut at, ">")
+    if ids.is_empty() { return false }
+    let hops_ = ids.len() > 1
+    spaces(t, mut at)
+    let arrow = next_is(t, mut at, "=>") || next_is(t, mut at, "=|")
+    if arrow {
+        spaces(t, mut at)
+        let end = ident(t, mut at)
+        if end.is_empty() { return false }
+        ids.push(end)
+        spaces(t, mut at)
+    }
+    let more = at < t.len()
+    if more && !next_is(t, mut at, "|") { return false }
+    if !arrow && !more && !hops_ { return false }
+    for i in 1..ids.len() { if ids[i - 1] != ids[i] { draw(mut c, ids[i - 1], ids[i]) } }
+    if arrow && !name.is_empty() { c.stories.push(Story { name, ids, line }) }
+    true
+}
+
+fn read_node(mut c: Chart, t: str, line: u64) -> Option<u64> {
+    let at: u64 = if is_mark(std.bytes.of_str(t)[0]) { 1 } else { 0 }
+    let id = ident(t, mut at)
+    if id.is_empty() || !next_is(t, mut at, ":") { return .None }
+    if node_named(c.nodes, id) is .Some(i) {
+        c.nodes[i] = Node { id, line }
+        return .Some(i)
+    }
+    c.nodes.push(Node { id, line })
+    .Some(c.nodes.len() - 1)
+}
+
+fn is_other(t: str) -> bool {
+    for p in ["//", "==", "view:", "ranks:", "title ", "sub ", "base ", "tone ", "group ", "theme ", "meter:"] {
+        if t.starts_with(p) { return true }
+    }
+    t.is_empty()
+}
+
+pub fn parse_chart(text: str) -> Chart {
+    let c = Chart { lines: [l.clone() for l in text.lines()] }
+    let cur: Option<u64> = .None
+    for i in 0..c.lines.len() {
+        let raw = c.lines[i].clone()
+        let t = raw.trim().clone()
+        let inside = raw.starts_with(" ") || raw.starts_with("\t")
+        if inside && cur is .Some(n) {
+            if after(t, "state:") is .Some(v) { c.nodes[n].state = v.trim().clone() }
+            if after(t, "fails:") is .Some(v) { c.nodes[n].fails = v.trim().clone() }
+        }
+        if inside || is_other(t) { continue }
+        cur = .None
+        if read_edge(mut c, t) || read_path(mut c, t, i) { continue }
+        cur = read_node(mut c, t, i)
+    }
+    c
+}
+
+/// Puts `mark` before a line's text, in place of any mark there.
+fn remark(line: str, mark: str) -> str {
+    let at: u64 = 0
+    spaces(line, mut at)
+    let b = std.bytes.of_str(line)
+    let rest = if at < b.len() && is_mark(b[at]) { at + 1 } else { at }
+    "${line[0..at]}$mark${line[rest..line.len()]}"
+}
+
+fn mark_node(mut c: Chart, id: str, mark: str) {
+    if node_named(c.nodes, id) is .Some(n) {
+        let i = c.nodes[n].line
+        c.lines[i] = remark(c.lines[i], mark)
+    }
+}
+
+/// `=> end` becomes `=| end`: the story stops before its end.
+fn cut_short(line: str) -> str {
+    let .Some(p) = cut(line, "=>") else { return line.clone() }
+    "${p.0}=|${p.1}"
+}
+
+fn plain_name(text: str) -> str {
+    let out: Vec<u8> = []
+    for b in std.bytes.of_str(text) { out.push(if is_word(b) { b } else { '_' }) }
+    std.text.from_utf8_lossy(out)
+}
+
+fn told_of(s: Seen, name: str) -> Option<u64> {
+    for i in 0..s.told.len() { if s.told[i].name == name { return .Some(i) } }
+    .None
+}
+
+fn commas(list: [str]) -> str { std.text.join(list.to_vec(), ", ") }
+
+/// Marks each story and says how it goes: now, and after the fix.
+fn stories(mut c: Chart, now: Seen, fixed: Seen) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..c.stories.len() {
+        let name = c.stories[i].name.clone()
+        let line = c.stories[i].line
+        let end = c.stories[i].ids[c.stories[i].ids.len() - 1].clone()
+        let a = told_of(now, name) ?? continue
+        let b = told_of(fixed, name) ?? continue
+        let was = now.told[a].reach
+        let is_ = fixed.told[b].reach
+        let verdict = "works"
+        if is_ == .Works {
+            if was != .Works {
+                verdict = "fixed"
+                c.lines[line] = remark(c.lines[line], "+")
+                mark_node(mut c, end, "+")
+            }
+        } else {
+            let path = if fixed.told[b].path.is_empty() { now.told[a].path.clone() } else { fixed.told[b].path.clone() }
+            verdict = if was == .Works { "broken by the fix" } else if is_ == .Never { "unreached" } else {
+                "reached only via ${std.text.join(path, " > ")}, not the drawn path"
+            }
+            mark_node(mut c, end, "?")
+            c.lines[line] = cut_short(c.lines[line])
+        }
+        out.push("  $name: $verdict")
+    }
+    out
+}
+
+/// What the model does and the chart does not draw, and the reverse. The chart is the intent and the model is the
+/// code, so any difference is a finding. Undrawn steps are added to `add`.
+fn differences(c: Chart, graphs: [(str, Seen)], chart: str, mut add: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let told: Set<str> = Set.new()
+    let taken: Set<str> = Set.new()
+    let reached: Set<str> = Set.new()
+    for g in graphs {
+        let found: Vec<str> = []
+        for n in g.1.reached {
+            reached.insert(n.clone())
+            if node_named(c.nodes, n) is .None { found.push("  $chart = \"$n\" is not a node on the chart") }
+        }
+        if !c.starts.is_empty() {
+            let want = c.starts.clone()
+            want.sort()
+            for n in g.1.starts { if !one_of(want, n) { found.push("  starts on $n, the chart starts on ${commas(want)}") } }
+        }
+        for h in g.1.hops {
+            let key = "${h.from} > ${h.to}"
+            taken.insert(key.clone())
+            if drawn(c, h.from, h.to) || !told.insert(key.clone()) { continue }
+            let by = commas(h.acts)
+            found.push("  ${h.from} -> ${h.to} by $by: no arrow on the chart")
+            add.push("!undrawn_${plain_name("${h.from}_${h.to}")}: $key | $by | The ${g.0} model takes this step and the chart has no arrow for it: draw it, or find why the code allows it.")
+        }
+        if !found.is_empty() { out.push("model (${g.0}) does what the chart does not draw:") }
+        for f in found { out.push(f.clone()) }
+    }
+    if graphs.is_empty() { return out }
+    let spots: Set<str> = Set.new()
+    for n in c.nodes { if n.state.is_empty() && n.fails.is_empty() { spots.insert(n.id.clone()) } }
+    let never = [n.clone() for n in spots.items() if !reached.contains(n)]
+    never.sort()
+    let dead = [(e.0.clone(), e.1.clone()) for e in c.edges if e.0 != e.1 && spots.contains(e.0) && spots.contains(e.1) && !taken.contains("${e.0} > ${e.1}")]
+    dead.sort()
+    if !dead.is_empty() || !never.is_empty() { out.push("chart draws what the model never does:") }
+    for e in dead { out.push("  ${e.0} -> ${e.1}: the model never takes this arrow") }
+    for n in never { out.push("  $n: the model never reaches this node") }
+    out
+}
+
+/// Draws each broken rule's counterexample as a path that ends on the node naming the rule.
+fn draw_broken(mut c: Chart, label: str, r: Rules, chart: str, mut add: Vec<str>) {
+    for v in r.verdicts {
+        if v.outcome != .Broken { continue }
+        let harm = ""
+        for n in c.nodes { if harm.is_empty() && n.fails == v.rule { harm = n.id.clone() } }
+        if harm.is_empty() {
+            harm = "violated_${plain_name(v.rule)}"
+            add.push(if v.rule == DEADLOCK { "!$harm: Stuck: no step out [state]" } else { "!$harm: ${v.rule} fails [state]" })
+        } else { mark_node(mut c, harm, "!") }
+        let last = if v.steps.is_empty() { "user" } else { v.steps[v.steps.len() - 1].actor.clone() }
+        let path = visited(v.trace.states, chart, last)
+        if path.is_empty() { path.push(harm.clone()) }
+        let did: Vec<str> = []
+        for s in v.steps {
+            let dst = s.dst ?? harm.clone()
+            let hop = dst.clone()
+            if s.src is .Some(src) { if s.dst is .Some(_) { if src != dst { hop = "$src > $dst" } } }
+            let note = if s.changed.is_empty() { s.action.clone() } else { "${s.action}: ${std.text.join(s.changed, "; ")}" }
+            add.push("!$hop | ${s.actor} | $note")
+            did.push("${s.actor} ${s.action}")
+        }
+        let again = ""
+        if v.trace.back is .Some(b) {
+            again = if b == v.trace.states.len() { " The final state repeats forever." } else { " The last steps repeat forever." }
+        }
+        let cx = if label == "fixed" { "cx_fixed_" } else { "cx_" }
+        add.push("!$cx${plain_name(v.rule)}: ${std.text.join(path, " > ")} => $harm | $label counterexample | ${std.text.join(did, ", then ")}: ${v.rule} fails.$again")
+    }
+}
+
+/// One config's verdicts, its comparison with the chart, and the message of a comparison that failed.
+pub struct Checked { pub rules: Rules, pub seen: Seen = Seen {}, pub err: str = "", pub code: u8 = 0 }
+
+pub struct Marking { pub viz: str, pub out: str, pub chart: str }
+
+/// Prints the comparison and writes the marked chart.
+pub fn write_chart(m: Marking, mut c: Chart, now: Checked, fixed: Option<Checked>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop } {
+    let out: Vec<str> = ["stories:"]
+    let graphs: Vec<(str, Seen)> = []
+    let both: Vec<(str, Checked)> = [("current", now.clone())]
+    if fixed is .Some(f) { both.push(("fixed", f.clone())) }
+    for b in both {
+        let s = b.1
+        if !s.err.is_empty() {
+            say(std.text.join(out, "\n"))
+            fail Stop { msg: s.err.clone(), code: s.code }
+        }
+        if s.seen.skipped.is_empty() { graphs.push((b.0.clone(), s.seen.clone())) }
+        else { out.push("  (${base(s.rules.cfg)}: state graph skipped, ${s.seen.skipped}; stories by witness, no arrow check)") }
+    }
+    let final_ = both[both.len() - 1].1.clone()
+    for l in stories(mut c, now.seen, final_.seen) { out.push(l.clone()) }
+    let add: Vec<str> = []
+    for l in differences(c, graphs, m.chart, mut add) { out.push(l.clone()) }
+    for n in c.nodes {
+        if !n.fails.is_empty() && find_rule(final_.rules, n.fails) is .None && find_rule(now.rules, n.fails) is .None {
+            out.push("  ${n.id}: fails: ${n.fails} names no rule in the config")
+        }
+    }
+    for b in both { draw_broken(mut c, b.0, b.1.rules, m.chart, mut add) }
+    for n in c.nodes {
+        if !n.fails.is_empty() && find_rule(final_.rules, n.fails) == .Some(Outcome.Holds) && find_rule(now.rules, n.fails) != .Some(Outcome.Broken) {
+            out.push("  ${n.id}: never reached (${n.fails} holds)")
+        }
+    }
+    let path = if m.out.is_empty() { "${stem(m.viz)}.checked.viz" } else { m.out.clone() }
+    for a in add { c.lines.push(a.clone()) }
+    save(path, "${std.text.join(c.lines, "\n")}\n")?
+    out.push("chart: $path")
+    say(std.text.join(out, "\n"))
+    let viz = "${std.sys.Env.var("SKILL_DIR") ?? ".."}/../viz/scripts/viz"
+    if exists(viz) {
+        let cmd = std.sys.command(viz)
+        cmd.args = ["check", path]
+        cmd.stdout = .Inherit
+        cmd.stderr = .Inherit
+        let _ = start(cmd)?
+    }
+}

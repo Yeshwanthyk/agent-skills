@@ -1,0 +1,173 @@
+/// The page for a chat frame, and the export to kvim.
+namespace meat_review
+
+fn esc(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;") }
+
+/// Escaped text with `code` spans.
+fn prose(s: str) -> str {
+    let out = ""
+    let code = false
+    for part in esc(s).split("`") {
+        out.push(if code { "<code>$part</code>" } else { part.clone() })
+        code = !code
+    }
+    out
+}
+
+fn rows_html(s: Source, rows: [Row], mut out: str) {
+    for r in rows {
+        let class = if r.mark == '+' { " class=a" } else if r.mark == '-' { " class=d" } else { "" }
+        out.push("<div$class><i>${r.line}</i>${esc(row_text(s, r))}</div>")
+    }
+}
+
+fn range_html(v: View, g: Range, mut out: str) {
+    let item = v.reading.files[g.item]
+    let k = item.keep[g.keep]
+    let .Some(i) = file_index(v.change, item.path) else { return }
+    let .Some(s) = v.sources.get_view(item.path) else { return }
+    out.push("<figure><figcaption><b>${g.label}</b> <code>${esc(where_md(item, k))}</code>${if k.side == "old" { " (old)" } else { "" }}${if k.note.is_empty() { "" } else { "<br>${prose(k.note)}" }}</figcaption><div class=code>")
+    for b in blocks(v.change.files[i], s, k) {
+        if b.hidden.is_empty() {
+            rows_html(s, b.rows, mut out)
+            continue
+        }
+        out.push("<details><summary>${hidden_label(b)}</summary>")
+        rows_html(s, b.rows, mut out)
+        out.push("</details>")
+    }
+    out.push("</div></figure>")
+}
+
+fn findings_html(r: Reading, picks: [u64], mut out: str) {
+    if picks.is_empty() { return }
+    out.push("<ul class=finds>")
+    for n in picks {
+        let x = r.findings[n]
+        out.push("<li class=${x.severity}><b>${esc(if x.title.is_empty() { x.severity.clone() } else { x.title.clone() })}</b> <code>${esc(x.id)}</code> <code>${esc(place(x))}</code><br>${prose(x.text)}</li>")
+    }
+    out.push("</ul>")
+}
+
+/// One self-contained page: summary, flow, steps with their code, then tests and skimmed files.
+/// The frame supplies the background, padding and theme variables.
+pub fn html(v: View) -> str needs { std.sys.Env, std.sys.Fs } fails { Stop } {
+    let r = v.reading
+    let (parts, loose) = walk(r)
+    let out = "<!doctype html><html><head><meta charset=utf-8><meta name=viewport content=\"width=device-width\"><style>${read(skill("assets/page.css"))?}</style></head><body><p class=sum>${prose(r.summary.trim())}</p><p class=dim>${prose(heading(v))}</p>"
+    if !r.flow.trim().is_empty() {
+        let flow = r.flow.trim().replace("</script", "<\\/script")
+        out.push("<script>${read(skill("../viz/assets/viz.js"))?}</script>\n<script type=\"text/viz\">\n$flow\n</script>\n")
+    }
+    for i in 0..parts.len() {
+        let p = parts[i]
+        let link = if p.viz.is_empty() { "" } else { " data-viz-id=\"${esc(p.viz)}\"" }
+        out.push("<section><h2$link>${if parts.len() > 1 { "<i>${i + 1}</i> " } else { "" }}${esc(p.title)}</h2>")
+        if !p.why.is_empty() { out.push("<p>${prose(p.why)}</p>") }
+        if !p.check.is_empty() { out.push("<p class=check><b>Check</b> ${prose(p.check)}</p>") }
+        findings_html(r, p.findings, mut out)
+        for g in p.ranges { range_html(v, g, mut out) }
+        out.push("</section>")
+    }
+    if !loose.is_empty() {
+        out.push("<section><h2>Other findings</h2>")
+        findings_html(r, loose, mut out)
+        out.push("</section>")
+    }
+    if !r.tests.is_empty() {
+        out.push("<section><h2>Tests</h2><p class=dim>${count(r, "real")} real, ${count(r, "weak")} weak, ${count(r, "fake")} fake</p><ul>")
+        for t in r.tests { if t.verdict != "real" { out.push("<li><b>${t.verdict}</b> ${esc(t.name)} <code>${esc(base_name(t.file))}:${t.line}</code><br>${prose(t.why)}</li>") } }
+        out.push("</ul></section>")
+    }
+    let rest = skimmed(v)
+    if !rest.is_empty() { out.push("<details class=rest><summary>${rest.len()} files skimmed</summary><p>${prose(std.text.join(rest, ", "))}</p></details>") }
+    out.push("</body></html>\n")
+    out
+}
+
+@derive(std.Json)
+struct KvimKeep { side: str, start: u64, end: u64, note: str, fold: Vec<Fold> }
+
+@derive(std.Json)
+struct KvimFile { path: str, kind: str, reason: str, keep: Vec<KvimKeep> }
+
+@derive(std.Json)
+struct KvimTest { file: str, line: u64, name: str, proves: str, verdict: str, why: str }
+
+@derive(std.Json)
+struct KvimReading { summary: str, files: Vec<KvimFile>, tests: Vec<KvimTest> }
+
+@derive(std.Json)
+struct KvimFinding {
+    id: str,
+    file: str,
+    side: str,
+    line: u64,
+    @std.Json(rename: "endLine")
+    end_line: u64,
+    severity: str,
+    area: str,
+    text: str,
+}
+
+@derive(std.Json)
+struct KvimFindings { author: str, findings: Vec<KvimFinding> }
+
+/// kvim has no steps: a step's title and question become the note of its ranges.
+fn for_kvim(r: Reading) -> KvimReading {
+    let files: Vec<KvimFile> = []
+    for i in r.files {
+        let keep: Vec<KvimKeep> = []
+        for k in i.keep {
+            let note = k.note.clone()
+            if k.step > 0 && k.step <= r.steps.len() {
+                let s = r.steps[k.step - 1]
+                note = "${s.title}: ${if note.is_empty() { s.check.clone() } else { note }}"
+            }
+            keep.push(KvimKeep { side: k.side.clone(), start: k.start, end: k.end, note, fold: k.fold.clone() })
+        }
+        files.push(KvimFile { path: i.path.clone(), kind: i.kind.clone(), reason: i.reason.clone(), keep })
+    }
+    let tests = [KvimTest { file: t.file.clone(), line: t.line, name: t.name.clone(), proves: t.proves.clone(), verdict: t.verdict.clone(), why: t.why.clone() } for t in r.tests]
+    KvimReading { summary: r.summary.clone(), files, tests }
+}
+
+fn kvim_cli() -> str needs { std.sys.Env, std.sys.Fs } fails { Stop } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let places: Vec<str> = [std.sys.Env.var("KVIM_REVIEW") ?? "", "$home/.config/kvim/bin/review", "$home/.config/nvim/bin/review"]
+    for p in places { if !p.is_empty() && (std.sys.Fs.exists(p) ?? false) { return p.clone() } }
+    fail Stop { msg: "kvim's review command was not found (set KVIM_REVIEW)" }
+}
+
+/// Runs a kvim command with `json` on its stdin.
+fn feed(cli: str, verb: str, json: str, scope: [str]) -> std.sys.Output needs { std.sys.Fs, std.sys.Process } fails { Stop } {
+    let path = "/tmp/meat-review/kvim.json"
+    save(path, json)?
+    let args: Vec<str> = ["-c", "in=$$1; shift; exec \"$$@\" < \"$$in\"", "sh", path, cli.clone(), "reading", verb.clone(), "--stdin"]
+    for s in scope { args.push(s.clone()) }
+    run("sh", args)?
+}
+
+pub fn publish(r: Reading, o: Opts) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop } {
+    let cli = kvim_cli()?
+    let rev = o.scope.rev
+    let scope: Vec<str> = if rev.is_empty() { ["--mode", "changes"] } else { ["--mode", "revision", "--ref", rev.clone()] }
+    if !o.scope.file.is_empty() {
+        scope.push("--file")
+        scope.push(o.scope.file.clone())
+    }
+    let sent = feed(cli, "publish", std.json.encode(for_kvim(r)), scope)?
+    if !ok(sent) { stop(sent.stderr.trim())? }
+    say(sent.stdout.trim())
+    if !r.findings.is_empty() {
+        let findings = [KvimFinding {
+            id: x.id.clone(), file: x.file.clone(), side: x.side.clone(), line: x.line,
+            end_line: if x.end_line == 0 { x.line } else { x.end_line },
+            severity: x.severity.clone(), area: x.area.clone(),
+            text: if x.title.is_empty() { x.text.clone() } else { "${x.title}. ${x.text}" },
+        } for x in r.findings]
+        let added = feed(cli, "add", std.json.encode(KvimFindings { author: o.author.clone(), findings }), scope)?
+        say(if ok(added) { added.stdout.trim().clone() } else { "findings not added: ${added.stderr.trim()}" })
+    }
+    say("open in kvim: ${if rev.is_empty() { ",gv" } else { ":ReviewOpen $rev" }} then gR")
+}

@@ -1,0 +1,133 @@
+/// What a checkout could donate: installed and built directories found by walking it, and the paths a repo lists.
+namespace cowt_cli
+
+const DEPTH: u64 = 4
+
+/// How a directory was found, which decides the lockfile it follows. Seeds clone in this order.
+@derive(Copy, Eq, Ord)
+pub enum Kind { Cargo, Venv, Dir, Path }
+
+@derive(Eq, Ord)
+pub struct Item {
+    kind: Kind,
+    rel: str,
+}
+
+/// What this repo wants cloned.
+pub struct Want {
+    names: Vec<str>,
+    paths: Vec<str>,
+    cargo: bool,
+    python: bool,
+}
+
+pub fn wanted(c: Config) -> Want {
+    let names: Vec<str> = []
+    for line in c.all("copy.name") { for n in line.split_whitespace() { names.push(n.clone()) } }
+    let paths = c.all("copy.path")
+    if names.is_empty() && paths.is_empty() { names.push("node_modules") }
+    Want { names, paths, cargo: c.last("copy.cargo", "true") != "false", python: c.last("copy.python", "true") != "false" }
+}
+
+/// Shell-style `*`, `?` and `[a-z]` within one path segment; like the shell, only `.x` patterns match dotfiles.
+pub fn glob(pattern: str, name: str) -> bool {
+    if name.starts_with(".") && !pattern.starts_with(".") { return false }
+    glob_at(std.bytes.of_str(pattern), std.bytes.of_str(name))
+}
+
+fn glob_at(p: [u8], s: [u8]) -> bool {
+    if p.len() == 0 { return s.len() == 0 }
+    if p[0] == '*' { return glob_at(p[1..], s) || (s.len() > 0 && glob_at(p, s[1..])) }
+    if s.len() == 0 { return false }
+    if p[0] == '[' && p.len() > 2 {
+        let end = std.bytes.find_byte(p, 2, p.len(), ']')
+        if end < p.len() { return in_set(p[1..end], s[0]) && glob_at(p[end + 1..], s[1..]) }
+    }
+    (p[0] == '?' || p[0] == s[0]) && glob_at(p[1..], s[1..])
+}
+
+fn in_set(set: [u8], c: u8) -> bool {
+    let negated = set[0] == '!' || set[0] == '^'
+    let i = if negated { 1 } else { 0 }
+    let hit = false
+    while i < set.len() {
+        let range = i + 2 < set.len() && set[i + 1] == '-'
+        let last = if range { set[i + 2] } else { set[i] }
+        if c >= set[i] && c <= last { hit = true }
+        i += if range { 3 } else { 1 }
+    }
+    hit != negated
+}
+
+fn has_glob(s: str) -> bool { s.contains("*") || s.contains("?") || s.contains("[") }
+
+/// Every directory a checkout could donate, without entering what it finds, other checkouts or submodules.
+pub fn found_in(root: str, w: Want) -> Vec<Item> needs { std.sys.Fs } {
+    let out: Vec<Item> = []
+    walk(root, "", 1, w, mut out)
+    move out
+}
+
+fn walk(root: str, dir: str, depth: u64, w: Want, mut out: Vec<Item>) needs { std.sys.Fs } {
+    let entries = list_dir(under(root, dir))
+    if depth > 1 && entries.any({ e => e.name == ".git" }) { return }
+    for e in entries {
+        let rel = under(dir, e.name)
+        if e.name == "Cargo.lock" {
+            let target = under(dir, "target")
+            if w.cargo && e.kind is .File && is_dir("$root/$target") { out.push(Item { kind: .Cargo, rel: target }) }
+            continue
+        }
+        if !(e.kind is .Dir) || one_of(e.name, [".git", ".worktrees", ".cowt-trash"]) { continue }
+        let named = w.names.any({ n => glob(n, e.name) })
+        let env = (named || e.name == ".venv" || e.name == "venv") && is_file("$root/$rel/pyvenv.cfg")
+        if env {
+            if named || w.python { out.push(Item { kind: .Venv, rel }) }
+        } else if named {
+            out.push(Item { kind: .Dir, rel })
+        } else if depth < DEPTH && e.name != "node_modules" && e.name != "target" {
+            walk(root, rel, depth + 1, w, mut out)
+        }
+    }
+}
+
+/// The files and directories one `copy.path` line names: a literal path, or words that may hold globs.
+fn expand(root: str, line: str) -> Vec<str> needs { std.sys.Fs } {
+    if present("$root/$line") { return [line.clone()] }
+    let out: Vec<str> = []
+    for word in line.split_whitespace() {
+        let hits: Vec<str> = [""]
+        for part in word.split("/") {
+            let next: Vec<str> = []
+            for h in hits {
+                if !has_glob(part) { next.push(under(h, part)) } else {
+                    for e in list_dir(under(root, h)) { if glob(part, e.name) { next.push(under(h, e.name)) } }
+                }
+            }
+            hits = move next
+        }
+        hits.sort()
+        for h in hits { if present("$root/$h") { out.push(h.clone()) } }
+    }
+    move out
+}
+
+/// Whether a configured path stays inside the checkout.
+fn inside(rel: str) -> bool { rel != "." && rel != ".." && !rel.starts_with("/") && !rel.starts_with("../") }
+
+/// Everything a seed could clone, each path once: what any checkout has, then the listed paths main has.
+pub fn items(main: str, donors: [str], w: Want) -> Vec<Item> needs { std.sys.Fs, std.sys.Stdio } {
+    let all: Vec<Item> = []
+    for d in donors { for i in found_in(d, w) { all.push(i.clone()) } }
+    all.sort()
+    for line in w.paths {
+        for p in expand(main, line) {
+            let rel = std.path.normalize(p)
+            if inside(rel) { all.push(Item { kind: .Path, rel }) } else { say("skip $rel: outside the checkout") }
+        }
+    }
+    let seen: std.Set<str> = std.Set.new()
+    let out: Vec<Item> = []
+    for i in all { if seen.insert(i.rel.clone()) { out.push(i.clone()) } }
+    move out
+}

@@ -1,0 +1,115 @@
+namespace recap_cli
+
+/// State read now, as opposed to what the log says.
+pub struct Live { pub repos: Vec<Repo>, pub prs: Vec<str>, pub refs: Vec<Ref>, pub asked: bool }
+
+/// Local `HH:MM`, with the date when it is not today's.
+fn clock(at: str) -> str needs { std.sys.Clock } {
+    let ns = nanos(at)
+    if ns == 0 { return "?" }
+    try {
+        let t = std.time.local(std.time.Timestamp { ns: ns })?
+        let today = std.time.local(std.sys.Clock.wall())?
+        std.time.format_civil(t, if t.date == today.date { "%H:%M" } else { "%b %d %H:%M" })
+    } catch { std.sys.IoError { .. } => at.clone() }
+}
+
+fn count(n: u64, one: str) -> str { if n == 1 { "1 $one" } else { "$n ${one}s" } }
+
+/// Up to `cap` names, then how many more.
+fn some(v: Vec<str>, cap: u64) -> str {
+    let shown: Vec<str> = [v[i].clone() for i in 0..std.num.min(v.len(), cap)]
+    "${std.text.join(shown, ", ")}${if v.len() > cap { " +${v.len() - cap} more" } else { "" }}"
+}
+
+fn ask_line(a: Ask, inside: bool, cap: u64) -> str needs { std.sys.Clock } {
+    "${if inside { ">" } else { " " }} ${clock(a.at)} ${clip(a.text, cap)}\n"
+}
+
+/// The first message, which holds the goal, and the latest ones.
+fn asks(l: Log, first: u64) -> str needs { std.sys.Clock } {
+    let n = l.asks.len()
+    let (last, cap): (u64, u64) = if l.whole { (60, 180) } else { (6, 260) }
+    let out = "\nASKED (${count(n, "message")}; > marks the ones in this span)\n"
+    for i in 0..n {
+        let hidden = i > 0 && i + last < n
+        if !hidden { out.push(ask_line(l.asks[i], i >= first, cap)) }
+        else if i == 1 { out.push("  … ${n - last - 1} more${if l.whole { "" } else { "; --all lists them" }}\n") }
+    }
+    out
+}
+
+/// The last two folders of a path.
+fn place(dir: str) -> str {
+    let p = dir.split("/")
+    if p.len() < 3 { dir.clone() } else { "${p[p.len() - 2]}/${p[p.len() - 1]}" }
+}
+
+/// One line per command, naming the checks whose latest run it was.
+fn checks(all_checks: Vec<Check>, cwd: str) -> str {
+    let lines: Vec<str> = []
+    let failed: Vec<bool> = []
+    let i: u64 = 0
+    while i < all_checks.len() {
+        let c = all_checks[i].clone()
+        let names: Vec<str> = []
+        while i < all_checks.len() && all_checks[i].run == c.run && all_checks[i].end == c.end && all_checks[i].dir == c.dir {
+            names.push(all_checks[i].name.clone())
+            i += 1
+        }
+        let mark = match c.end { .Passed => "passed", .Failed => "FAILED", .Hidden => "exit hidden", .Running => "running" }
+        let at = if c.dir == cwd || c.dir == "" || c.dir.contains("$") { "" } else { " in ${place(c.dir)}" }
+        lines.push("  $mark: ${some(names, 4)}$at — ${c.proof}\n")
+        failed.push(c.end == .Failed)
+    }
+    if lines.is_empty() { return "" }
+    let from = if lines.len() > 12 { lines.len() - 12 } else { 0 }
+    let out = "\nCHECKS (latest run of each; “exit hidden”: a pipe or later command took the exit status)\n"
+    if from > 0 { out.push("  … $from earlier; any that failed are listed\n") }
+    // A failure stays listed however old it is.
+    for n in 0..lines.len() { if n >= from || failed[n] { out.push(lines[n]) } }
+    out
+}
+
+pub fn render(l: Log, s: Span, live: Live) -> str needs { std.sys.Clock } {
+    let out = "${l.host} session in ${l.cwd}\n${if l.whole { "whole session" } else { "span" }} since ${clock(s.at)}: ${count(s.calls, "tool call")}, ${s.failed} failed\n"
+    out.push(asks(l, s.first))
+    if l.replied != "" { out.push("\nLAST REPLY (the agent's claim)\n  ${safe(l.replied, 500)}\n") }
+    out.push(checks(s.checks, l.cwd))
+    let open: Vec<Job> = [j.clone() for j in l.jobs if j.status == ""]
+    if !open.is_empty() {
+        out.push("\nNO END RECORDED (background work; may still be running)\n")
+        for j in open { out.push("  ${clock(j.at)} ${j.what} [${clip(j.id, 60)}]\n") }
+    }
+    let asked: Vec<Question> = [q.clone() for q in l.questions if q.at >= s.at]
+    if !asked.is_empty() {
+        out.push("\nQUESTIONS TO THE USER\n")
+        for q in asked { out.push("  ${q.text} → ${if q.answer == "" { "no answer recorded" } else { q.answer }}\n") }
+    }
+    for i in 0..live.repos.len() { out.push(repo(live.repos[i], s.at)) }
+    let prs: Vec<str> = []
+    let missed: Vec<str> = []
+    for i in 0..live.prs.len() {
+        if live.prs[i] == "" { note(mut missed, live.refs[i].link) } else { note(mut prs, live.prs[i]) }
+    }
+    if !prs.is_empty() {
+        out.push("\nPULL REQUESTS (now)\n")
+        for p in prs { out.push("  $p\n") }
+    }
+    let gaps: Vec<str> = []
+    if !missed.is_empty() { gaps.push("GitHub gave no answer for ${some(missed, 4)}") }
+    if !live.asked && !s.prs.is_empty() { gaps.push("pull requests (--no-pr): ${some(s.prs, 4)}") }
+    if live.repos.is_empty() { gaps.push("no git repo found") }
+    if l.commands == 0 && l.raw_calls > 0 { gaps.push("commands and checks, which this older Codex log keeps in another form") }
+    if l.bad_lines > 0 { gaps.push("${count(l.bad_lines, "log line")} unreadable") }
+    if !gaps.is_empty() { out.push("\nNOT CHECKED: ${std.text.join(gaps, "; ")}\n") }
+    out
+}
+
+fn repo(r: Repo, since: str) -> str needs { std.sys.Clock } {
+    let sync = if r.upstream == "" { "no upstream" } else { "${r.ahead} ahead, ${r.behind} behind ${r.upstream}" }
+    let out = "\nREPO ${r.root} (now)\n  ${r.branch} @ ${r.head}, $sync\n  uncommitted: ${r.changed} changed, ${r.untracked} untracked${if r.conflicts > 0 { ", ${r.conflicts} CONFLICTED" } else { "" }}\n"
+    if !r.touched.is_empty() { out.push("  of those, written since ${clock(since)}: ${some(r.touched, 12)}\n") }
+    if r.commits.is_empty() { out.push("  no commits since ${clock(since)}\n") } else { out.push("  commits since ${clock(since)}: ${some(r.commits, 6)}\n") }
+    out
+}

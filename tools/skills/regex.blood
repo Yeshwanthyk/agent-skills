@@ -1,0 +1,397 @@
+/// The regular expressions case files use, matched in time linear in the text.
+/// Covers literals, `.`, classes, groups, `|`, `* + ? {m,n}`, `^ $ \A \Z \b \B` and `\d \w \s`.
+/// Anything else (backreferences, lookaround, inline flags) is refused when the pattern is read.
+namespace skills_tool
+
+@derive(std.Eq, Copy)
+enum Op {
+    One { c: u32 },
+    Any,
+    Set { at: u64 },
+    /// Continue at both offsets, relative to this instruction.
+    Fork { a: i64, b: i64 },
+    Jump { a: i64 },
+    LineStart,
+    LineEnd,
+    TextStart,
+    TextEnd,
+    Edge,
+    NotEdge,
+    Done,
+}
+
+struct Class {
+    negated: bool = false
+    ranges: Vec<(u32, u32)> = []
+    /// `d`, `w`, `s` and their opposites `D`, `W`, `S`.
+    kinds: Vec<u8> = []
+}
+
+@derive(Copy)
+pub struct Flags {
+    /// Ignore case.
+    pub i: bool = false
+    /// `^` and `$` match at every line.
+    pub m: bool = false
+    /// `.` matches a newline.
+    pub s: bool = false
+}
+
+pub struct Regex {
+    code: Vec<Op>
+    classes: Vec<Class>
+    flags: Flags
+}
+
+struct Parser {
+    text: str
+    at: u64 = 0
+    classes: Vec<Class> = []
+    flags: Flags
+}
+
+const BACKSLASH: u32 = 92
+
+pub fn regex(pattern: str, flags: Flags) -> Regex fails { Stop } {
+    let p = Parser { text: pattern.clone(), flags }
+    let code = p.choice()?
+    if p.at < p.text.len() { p.refuse("unbalanced )")? }
+    code.push(.Done)
+    Regex { code, classes: p.classes.clone(), flags }
+}
+
+fn Parser.refuse(p: Parser, why: str) fails { Stop } { fail Stop { msg: "pattern ${p.text}: $why" } }
+
+fn Parser.peek(p: Parser) -> u32 { if p.at < p.text.len() { std.text.scalar_at(p.text, p.at) } else { 0 } }
+
+fn Parser.next(mut p: Parser) -> u32 {
+    let c = p.peek()
+    if p.at < p.text.len() { p.at += std.text.scalar_len(p.text.byte(p.at)) }
+    c
+}
+
+fn Parser.eat(mut p: Parser, s: str) -> bool {
+    if !std.text.matches_at(p.text, p.at, s) { return false }
+    p.at += s.len()
+    true
+}
+
+fn size(code: Vec<Op>) -> i64 { code.len().to_i64() }
+
+fn append(mut to: Vec<Op>, code: Vec<Op>) { for op in code { to.push(op) } }
+
+fn Parser.choice(mut p: Parser) -> Vec<Op> fails { Stop } {
+    let left = p.sequence()?
+    if !p.eat("|") { return left }
+    let right = p.choice()?
+    let out: Vec<Op> = [.Fork { a: 1, b: size(left) + 2 }]
+    append(mut out, left)
+    out.push(.Jump { a: size(right) + 1 })
+    append(mut out, right)
+    out
+}
+
+fn Parser.sequence(mut p: Parser) -> Vec<Op> fails { Stop } {
+    let out: Vec<Op> = []
+    while p.at < p.text.len() && p.text.byte(p.at) != '|' && p.text.byte(p.at) != ')' {
+        let atom = p.atom()?
+        append(mut out, p.repeated(atom)?)
+    }
+    out
+}
+
+fn Parser.atom(mut p: Parser) -> Vec<Op> fails { Stop } {
+    if p.eat("(") {
+        if p.eat("?") && !p.eat(":") { p.refuse("(? groups other than (?: are not supported")? }
+        let inner = p.choice()?
+        if !p.eat(")") { p.refuse("missing )")? }
+        return inner
+    }
+    if p.eat("[") { return p.class()? }
+    if p.eat(".") { return [.Any] }
+    if p.eat("^") { return [if p.flags.m { .LineStart } else { .TextStart }] }
+    if p.eat("$$") { return [.LineEnd] }
+    if p.eat("\\") {
+        let c = p.peek()
+        let op: Option<Op> = if c == 'b' { .Some(.Edge) } else if c == 'B' { .Some(.NotEdge) } else if c == 'A' { .Some(.TextStart) } else if c == 'Z' { .Some(.TextEnd) } else { .None }
+        if op is .Some(found) {
+            let _ = p.next()
+            return [found]
+        }
+        if kind_of(c) is .Some(kind) {
+            let _ = p.next()
+            return p.set(Class { kinds: [kind] })
+        }
+        return [.One { c: p.fold(p.escape()?) }]
+    }
+    let c = p.next()
+    if c == '*' || c == '+' || c == '?' { p.refuse("nothing to repeat")? }
+    [.One { c: p.fold(c) }]
+}
+
+fn Parser.set(mut p: Parser, class: Class) -> Vec<Op> {
+    p.classes.push(class.clone())
+    [.Set { at: p.classes.len() - 1 }]
+}
+
+fn Parser.fold(p: Parser, c: u32) -> u32 { if p.flags.i { lowered(c) } else { c } }
+
+fn kind_of(c: u32) -> Option<u8> {
+    if c == 'd' { .Some('d') } else if c == 'w' { .Some('w') } else if c == 's' { .Some('s') } else if c == 'D' { .Some('D') } else if c == 'W' { .Some('W') } else if c == 'S' { .Some('S') } else { .None }
+}
+
+/// The character after a backslash.
+fn Parser.escape(mut p: Parser) -> u32 fails { Stop } {
+    if p.at >= p.text.len() { p.refuse("ends in a backslash")? }
+    let c = p.next()
+    if c == 'n' { return 10 }
+    if c == 't' { return 9 }
+    if c == 'r' { return 13 }
+    if c == 'f' { return 12 }
+    if c == 'v' { return 11 }
+    if c == 'x' || c == 'u' {
+        let value: u32 = 0
+        let digits: u64 = if c == 'x' { 2 } else { 4 }
+        for _ in 0..digits {
+            let digit = if p.at < p.text.len() { hex(p.text.byte(p.at)) } else { Option<u8>.None }
+            let .Some(d) = digit else {
+                p.refuse("bad hex escape")?
+                return 0
+            }
+            value = value * 16 + d.to_u32()
+            p.at += 1
+        }
+        return value
+    }
+    if c < 128 && std.text.is_ascii_alnum(c.to_u8()) { p.refuse("unsupported escape")? }
+    c
+}
+
+fn Parser.class(mut p: Parser) -> Vec<Op> fails { Stop } {
+    let class = Class { negated: p.eat("^") }
+    let first = true
+    loop {
+        if p.at >= p.text.len() { p.refuse("missing ]")? }
+        if !first && p.eat("]") { break }
+        first = false
+        let from = p.next()
+        if from == BACKSLASH {
+            if kind_of(p.peek()) is .Some(kind) {
+                class.kinds.push(kind)
+                let _ = p.next()
+                continue
+            }
+            from = p.escape()?
+        }
+        let to = from
+        if p.peek() == '-' && p.at + 1 < p.text.len() && p.text.byte(p.at + 1) != ']' {
+            p.at += 1
+            to = p.next()
+            if to == BACKSLASH { to = p.escape()? }
+            if to < from { p.refuse("range out of order")? }
+        }
+        class.ranges.push((from, to))
+    }
+    p.set(class)
+}
+
+/// `{m}`, `{m,}`, `{,n}` or `{m,n}`; a brace that is none of these stands for itself.
+fn Parser.bounds(mut p: Parser) -> Option<(u64, Option<u64>)> {
+    let .Some(end) = std.text.find_sub_in(p.text, p.at, p.text.len(), "}") else { return .None }
+    let inner = p.text[p.at + 1..end].clone()
+    let (low, high) = if cut(inner, ",") is .Some(pair) { pair } else { (inner.clone(), inner.clone()) }
+    if inner == "" { return .None }
+    let min = number(if low == "" { "0" } else { low })
+    let max = number(high)
+    if min is .None || (high != "" && max is .None) { return .None }
+    p.at = end + 1
+    .Some((min ?? 0, max))
+}
+
+fn Parser.repeated(mut p: Parser, atom: Vec<Op>) -> Vec<Op> fails { Stop } {
+    let code = atom.clone()
+    let min: u64 = 0
+    let max: Option<u64> = .None
+    if p.eat("*") {} else if p.eat("+") { min = 1 } else if p.eat("?") { max = .Some(1) } else if p.peek() == '{' {
+        let .Some(b) = p.bounds() else { return code }
+        min = b.0
+        max = b.1
+    } else { return code }
+    // Laziness changes which text matches, not whether it does.
+    let _ = p.eat("?")
+    if p.peek() == '*' || p.peek() == '+' || p.peek() == '?' { p.refuse("multiple repeat")? }
+    if min > 1000 || (max ?? 0) > 1000 { p.refuse("repeat count over 1000")? }
+    let out: Vec<Op> = []
+    for _ in 0..min { append(mut out, code) }
+    if max is .Some(most) {
+        if most < min { p.refuse("repeat bounds out of order")? }
+        for _ in min..most {
+            out.push(.Fork { a: 1, b: size(code) + 1 })
+            append(mut out, code)
+        }
+        return out
+    }
+    out.push(.Fork { a: 1, b: size(code) + 2 })
+    append(mut out, code)
+    out.push(.Jump { a: -size(code) - 1 })
+    out
+}
+
+fn lowered(c: u32) -> u32 {
+    if c < 128 { return if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+    let s = ""
+    if std.text.decode_char(char_text(c), 0).c == c { s = char_text(c) }
+    std.text.scalar_at(std.text.lower(s), 0)
+}
+
+fn char_text(c: u32) -> str {
+    let out: Vec<u8> = []
+    if c < 2048 {
+        out.push((192 + c / 64).to_u8())
+    } else {
+        if c < 65536 { out.push((224 + c / 4096).to_u8()) } else {
+            out.push((240 + c / 262144).to_u8())
+            out.push((128 + c / 4096 % 64).to_u8())
+        }
+        out.push((128 + c / 64 % 64).to_u8())
+    }
+    out.push((128 + c % 64).to_u8())
+    std.text.from_utf8_lossy(out)
+}
+
+/// Letters, digits and `_`, in any script.
+pub fn wordy(c: u32) -> bool {
+    if c < 128 { return std.text.is_ascii_alnum(c.to_u8()) || c == '_' }
+    std.text.is_alphanumeric(std.text.decode_char(char_text(c), 0).c)
+}
+
+fn spacy(c: u32) -> bool {
+    if c < 128 { return c == ' ' || (c >= 9 && c <= 13) || (c >= 28 && c <= 31) }
+    std.text.is_whitespace(std.text.decode_char(char_text(c), 0).c)
+}
+
+fn Class.holds(k: Class, c: u32) -> bool {
+    for r in k.ranges { if c >= r.0 && c <= r.1 { return true } }
+    for kind in k.kinds {
+        let lower = kind | 32
+        let hit = if lower == 'd' { c >= '0' && c <= '9' } else if lower == 'w' { wordy(c) } else { spacy(c) }
+        if hit == (kind == lower) { return true }
+    }
+    false
+}
+
+/// Where the matcher stands: the characters around it, and whether they exist.
+@derive(Copy)
+struct Place {
+    prev: u32
+    here: u32
+    start: bool
+    end: bool
+    /// Only a final newline follows.
+    last_line: bool
+}
+
+struct Threads {
+    list: Vec<u64> = []
+    /// The step at which each instruction was last added.
+    seen: Vec<u64>
+}
+
+/// Adds the instructions reachable from `from` without reading a character; true when that ends the pattern.
+fn Regex.reach(r: Regex, mut t: Threads, from: u64, step: u64, p: Place, mut todo: Vec<u64>) -> bool {
+    todo.push(from)
+    while todo.len() > 0 {
+        let pc = try { todo.pop()? } catch { std.NotFound { .. } => 0 }
+        if t.seen[pc] == step { continue }
+        t.seen[pc] = step
+        let edge = (!p.start && wordy(p.prev)) != (!p.end && wordy(p.here))
+        let go = match r.code[pc] {
+            .Done => { return true }
+            .Fork { a, b } => {
+                todo.push((pc.to_i64() + b).to_u64())
+                todo.push((pc.to_i64() + a).to_u64())
+                false
+            }
+            .Jump { a } => {
+                todo.push((pc.to_i64() + a).to_u64())
+                false
+            }
+            .TextStart => p.start
+            .LineStart => p.start || p.prev == 10
+            .TextEnd => p.end
+            .LineEnd => p.end || p.last_line || (r.flags.m && p.here == 10)
+            .Edge => edge
+            .NotEdge => !edge
+            .One { .. } => {
+                t.list.push(pc)
+                false
+            }
+            .Any => {
+                t.list.push(pc)
+                false
+            }
+            .Set { .. } => {
+                t.list.push(pc)
+                false
+            }
+        }
+        if go { todo.push(pc + 1) }
+    }
+    false
+}
+
+fn zeros(n: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for _ in 0..n { out.push(0) }
+    out
+}
+
+/// Whether the pattern matches anywhere in `text`.
+pub fn Regex.matches(r: Regex, text: str) -> bool {
+    let now = Threads { seen: zeros(r.code.len()) }
+    let then = Threads { seen: zeros(r.code.len()) }
+    let todo: Vec<u64> = []
+    let at: u64 = 0
+    let step: u64 = 1
+    let prev: u32 = 0
+    loop {
+        let end = at >= text.len()
+        let here = if end { 0 } else { std.text.scalar_at(text, at) }
+        let next = if end { at } else { at + std.text.scalar_len(text.byte(at)) }
+        let place = Place { prev, here, start: at == 0, end, last_line: here == 10 && next == text.len() }
+        // `now.seen` was filled for this step while the last character was read.
+        if r.reach(mut now, 0, step, place, mut todo) { return true }
+        if end { return false }
+        let after_end = next >= text.len()
+        let after = if after_end { 0 } else { std.text.scalar_at(text, next) }
+        let ahead = Place {
+            prev: here, here: after, start: false, end: after_end,
+            last_line: after == 10 && next + 1 == text.len(),
+        }
+        then.list.clear()
+        step += 1
+        for pc in now.list {
+            if r.takes(r.code[pc], here) && r.reach(mut then, pc + 1, step, ahead, mut todo) { return true }
+        }
+        let swap = now
+        now = then
+        then = swap
+        prev = here
+        at = next
+    }
+}
+
+fn Regex.takes(r: Regex, op: Op, c: u32) -> bool {
+    match op {
+        .One { c: want } => c == want || (r.flags.i && lowered(c) == want)
+        .Any => c != 10 || r.flags.s
+        .Set { at } => {
+            let hit = r.classes[at].holds(c)
+            if !hit && r.flags.i { hit = r.classes[at].holds(lowered(c)) || (c >= 'a' && c <= 'z' && r.classes[at].holds(c - 32)) }
+            hit != r.classes[at].negated
+        }
+        _ => false
+    }
+}
+
+pub fn found(pattern: str, flags: Flags, text: str) -> bool fails { Stop } { regex(pattern, flags)?.matches(text) }

@@ -35,4 +35,4 @@ Use this reference when work is handed to another worker: a dispatched agent, a 
 
 When the host is [T3 Code](hosts/t3.md) or [Pi](hosts/pi.md), read its note for how dispatch, waiting, and display map onto its tools.
 
-For a restart, replacement, or transfer to a receiver without the working context, use the [handoffs principle](principles/handoffs.md).
+A receiver without the working context needs a checkpoint: objective, scope, decisions, completed work with evidence, outstanding work and next action. It checks that against live state, then continues from the completed artifacts.

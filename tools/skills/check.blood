@@ -1,0 +1,209 @@
+/// `skills check`: the router's file graph, its Triggers coverage and every local Markdown link.
+namespace skills_tool
+
+const ROUTER: str = "yesh-router"
+/// Keeps the index scannable. The note holds the full condition.
+const ROW_WORDS: u64 = 12
+/// Hosts send the router every turn and depend on these; dropping one silently changes behavior.
+const RUN_NEEDS: str = "direct invocation wins|Verify on the real surface|Wait for approval|references/principles.md|references/delegation.md|references/routing.md|references/session-records.md"
+
+@derive(std.Json)
+struct Retired {
+    name: str
+    now: Option<str> = .None
+}
+
+/// The checkout being checked, with its problems so far.
+struct Checkup {
+    root: str
+    errors: Vec<str> = []
+    /// Links by document, so each file is read once.
+    seen: Map<str, Links> = Map.new()
+}
+
+fn Checkup.bad(mut c: Checkup, msg: str) { add_new(mut c.errors, msg) }
+
+fn Checkup.show(c: Checkup, path: str) -> str {
+    let root = "${c.root}/"
+    if path.starts_with(root) { path[root.len()..path.len()].clone() } else { path.clone() }
+}
+
+fn Checkup.inside(c: Checkup, path: str) -> bool { path == c.root || path.starts_with("${c.root}/") }
+
+fn Checkup.targets(c: Checkup, path: str) -> Vec<str> {
+    if c.seen.lookup(path) is .Some(f) { [l.resolved.clone() for l in f.links] } else { [] }
+}
+
+fn md_in(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    [real("$dir/$n") for n in names_in(dir) if n.ends_with(".md") && is_file("$dir/$n")]
+}
+
+fn Checkup.layout(mut c: Checkup) needs { std.sys.Fs } {
+    let router = "${c.root}/skills/$ROUTER"
+    if !is_file("$router/SKILL.md") { c.bad("Missing router document SKILL.md: skills/$ROUTER/SKILL.md") }
+    if !is_dir("$router/playbooks") { c.bad("Missing router playbooks directory: skills/$ROUTER/playbooks") }
+    if !is_dir("$router/references/principles") { c.bad("Missing shared principles directory: skills/$ROUTER/references/principles") }
+    for name in ["delegation.md", "session-records.md"] {
+        if !is_file("$router/references/$name") { c.bad("Missing shared reference: skills/$ROUTER/references/$name") }
+    }
+    for old in ["skills/yesh-mode", "skills/yesh-router/references/agent-routing.md"] {
+        if (try { std.sys.Fs.lstat("${c.root}/$old")?.len >= 0 } catch { std.sys.IoError { .. } => false }) { c.bad("Retired router path exists: $old") }
+    }
+}
+
+fn Checkup.stale(c: Checkup, link: Link) -> Option<str> {
+    for path in [link.lexical.clone(), link.resolved.clone()] {
+        let rel = c.show(path)
+        if rel == "skills/yesh-router/references/agent-routing.md" { return .Some("agent-routing.md was replaced by yesh-router/references/delegation.md") }
+        if rel == "skills/yesh-mode" || rel.starts_with("skills/yesh-mode/") { return .Some("moved content remains under skills/yesh-mode") }
+    }
+    .None
+}
+
+fn Checkup.links(mut c: Checkup) needs { std.sys.Fs } fails { Stop } {
+    let docs: Vec<str> = []
+    if is_file("${c.root}/README.md") { docs.push("${c.root}/README.md") }
+    for f in files_under("${c.root}/skills") { if f.ends_with(".md") { docs.push("${c.root}/skills/$f") } }
+    for doc in docs {
+        let name = c.show(doc)
+        let found = links_of(doc)?
+        for issue in found.issues { c.bad("$name: $issue") }
+        for link in found.links {
+            if c.stale(link) is .Some(why) { c.bad("$name: stale moved path ${link.target} ($why)") }
+            if !c.inside(link.lexical) {
+                c.bad("$name: local link escapes checkout: ${link.target}")
+            } else if !c.inside(link.resolved) {
+                c.bad("$name: link resolves outside checkout: ${link.target}")
+            } else if !(is_file(link.resolved) || is_dir(link.resolved)) {
+                c.bad("$name: missing target ${link.target} (${c.show(link.resolved)})")
+            }
+        }
+        c.seen.insert(real(doc), found)
+    }
+}
+
+/// Skills other than the router, then playbooks: each must be in Triggers once.
+fn catalog(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = [real("$root/skills/$n/SKILL.md") for n in skill_names("$root/skills") if n != ROUTER]
+    for p in md_in("$root/skills/$ROUTER/playbooks") { out.push(p.clone()) }
+    out
+}
+
+fn Checkup.triggers(mut c: Checkup) needs { std.sys.Fs } fails { Stop } {
+    let router = "${c.root}/skills/$ROUTER/SKILL.md"
+    if !is_file(router) { return }
+    if section_files(router, "Triggers", false)?.is_empty() { c.bad("skills/$ROUTER/SKILL.md has no ## Triggers section with method links") }
+    let listed_files = section_files(router, "Triggers", true)?
+    for want in catalog(c.root) {
+        let n: u64 = 0
+        for t in listed_files { if t == want { n += 1 } }
+        if n == 0 { c.bad("Method catalog omits actual target: ${c.show(want)}") }
+        if n > 1 { c.bad("Method catalog lists target more than once: ${c.show(want)}") }
+    }
+    if listed_files.contains(real(router)) { c.bad("Method catalog points at non-catalog skill: skills/$ROUTER/SKILL.md") }
+}
+
+fn Checkup.run_section(mut c: Checkup) needs { std.sys.Fs } fails { Stop } {
+    let router = "${c.root}/skills/$ROUTER/SKILL.md"
+    if !is_file(router) { return }
+    let run = ""
+    let inside = false
+    for line in read(router)?.lines() {
+        if line.starts_with("## ") { inside = line[3..line.len()].trim() == "Run" } else if inside { run.push("$line\n") }
+    }
+    if run.trim() == "" {
+        c.bad("Router has no ## Run section: skills/$ROUTER/SKILL.md")
+        return
+    }
+    for need in RUN_NEEDS.split("|") {
+        if !run.contains(need) { c.bad("Router ## Run is missing '$need': skills/$ROUTER/SKILL.md") }
+    }
+}
+
+/// `| when | [name](path) |`: the phrase, label and path of an index row.
+fn index_row(line: str) -> Option<(str, str, str)> {
+    if !line.starts_with("|") || !line.trim_end().ends_with("|") || line.trim_end() != line { return .None }
+    let inner = line[1..line.len() - 1].clone()
+    let cells: Vec<str> = [c.clone() for c in inner.split("|")]
+    if cells.len() != 2 { return .None }
+    let link = cells[1].trim()
+    let found = raw_targets(link)
+    if found.len() != 1 || !link.starts_with("[") || !link.ends_with(")") { return .None }
+    .Some((cells[0].trim().clone(), before(link[1..link.len()].clone(), "]("), found[0].clone()))
+}
+
+fn Checkup.principles(mut c: Checkup) needs { std.sys.Fs } fails { Stop } {
+    let refs = "${c.root}/skills/$ROUTER/references"
+    let index = "$refs/principles.md"
+    if !is_file(index) {
+        c.bad("Missing principle index: ${c.show(index)}")
+        return
+    }
+    let rows: Map<str, (str, str)> = Map.new()
+    for line in read(index)?.lines() {
+        if index_row(line) is .Some(r) { rows.insert(real(std.path.normalize("$refs/${r.2}")), (r.0.clone(), r.1.clone())) }
+    }
+    let targets = c.targets(real(index))
+    let owners: Set<str> = Set.new()
+    for doc in catalog(c.root) { for t in c.targets(doc) { owners.insert(t.clone()) } }
+    for note in md_in("$refs/principles") {
+        let name = c.show(note)
+        let when = false
+        for line in read(note)?.lines() {
+            if line.starts_with("**Read when:**") && line[14..line.len()].trim() != "" { when = true }
+        }
+        if !when { c.bad("Shared principle has no **Read when:** line: $name") }
+        if rows.lookup(note) is .Some(row) {
+            let words = std.text.split_whitespace(row.0).len()
+            if words == 0 { c.bad("Router principle row has no when-phrase: $name") }
+            if words > ROW_WORDS { c.bad("Router principle row exceeds $ROW_WORDS words: $name") }
+            if std.text.trim_matches(row.1, "`") != stem(note) { c.bad("Router principle row link text '${row.1}' != note name: $name") }
+        } else { c.bad("Missing principle row: $name") }
+        let n: u64 = 0
+        for t in targets { if t == note { n += 1 } }
+        if n == 0 { c.bad("Router principle table omits shared principle: $name") }
+        if n > 1 { c.bad("Router principle table lists principle more than once: $name") }
+        if !owners.contains(note) { c.bad("No skill or playbook links shared principle: $name") }
+    }
+}
+
+/// Links that still use the name of a retired skill, playbook or note.
+fn Checkup.retired(mut c: Checkup, list: Vec<Retired>) needs { std.sys.Fs } fails { Stop } {
+    for f in files_under("${c.root}/skills") {
+        if !f.ends_with(".md") { continue }
+        let text = read("${c.root}/skills/$f")?
+        for r in list {
+            let now = r.now ?? ""
+            // A name that lives on as a file of the same name stays linkable.
+            if r.name.ends_with(".md") || before(now, "#").ends_with("/${r.name}.md") { continue }
+            if !text.contains("[${r.name}](") && !text.contains("[`${r.name}`](") { continue }
+            let n: u64 = 0
+            for line in text.lines() {
+                n += 1
+                if line.contains("[${r.name}](") || line.contains("[`${r.name}`](") {
+                    c.bad("skills/$f:$n: links retired name `${r.name}`${if now == "" { "; it was removed" } else { "; it is now $now" }}")
+                }
+            }
+        }
+    }
+}
+
+/// Every problem in the checkout at `root`, and the line to print when there is none.
+pub fn check(root: str) -> (Vec<str>, str) needs { std.sys.Env, std.sys.Fs } fails { Stop } {
+    let c = Checkup { root: real(root) }
+    if !is_dir(c.root) { return (["Root is not a directory: ${c.root}"], "") }
+    let path = "${repo()}/scripts/retired-names.json"
+    let list = try { std.json.decode<Vec<Retired>>(read(path)?)? } catch {
+        Stop { msg } => { fail Stop { msg } }
+        std.json.Bad { .. } => { fail Stop { msg: "$path: not the JSON expected" } }
+    }
+    c.layout()
+    c.links()?
+    c.triggers()?
+    c.principles()?
+    c.run_section()?
+    c.retired(list)?
+    let notes = md_in("${c.root}/skills/$ROUTER/references/principles").len()
+    let pass = "PASS: ${catalog(c.root).len()} catalog entries, $notes shared principles, and local Markdown references"
+    (c.errors.clone(), pass)
+}

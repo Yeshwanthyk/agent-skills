@@ -1,0 +1,168 @@
+/// Tests of the checker, the mode builder and the eval grader. No agent starts here.
+namespace skills_tool
+
+test "patterns match as the eval cases rely on" {
+    for (pattern, text) in [("^a.c$", "abc"), ("viz(\\.py)?\\s+check\\b", "viz check x"), ("(?:ab|c)+d", "ababcd"), ("[^\\d\\s]{2,3}!", "1 ab!"), ("a*?b", "aab"), ("\\bcat\\b", "a cat.")] {
+        assert found(pattern, Flags {}, text)?
+    }
+    assert !found("^b", Flags {}, "a\nb")? && found("^b", Flags { m: true }, "a\nb")?
+    assert !found("a.b", Flags {}, "a\nb")? && found("A.b", Flags { i: true, s: true }, "a\nB")?
+    assert !found("\\bcat\\b", Flags {}, "concat")?
+}
+
+test "a pattern that would take exponential time elsewhere is quick" {
+    assert !found("(a+)+$", Flags {}, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!")?
+}
+
+test "a pattern this reader cannot follow is refused" {
+    for pattern in ["(a", "[a", "a**", "(?=a)", "\\1"] { assert (try found(pattern, Flags {}, "a")).is_err() }
+}
+
+test "a case file is read, and mistakes in it are named" {
+    let one = "# note\n[[case]]\nid = \"a\"\nprompt = 'say \"hi\"'\ntags = [\"x\", # why\n  \"y\"]\nexpect = { methods = [\"how\"], no_edits = true }\n"
+    let c = cases_in("f", "$one\n${one.replace("\"a\"", "\"b\"")}")?
+    assert c.len() == 2 && c[1].id == "b" && c[0].prompt == "say \"hi\"" && c[0].tags == ["x", "y"]
+    assert keys_of(c[0].expect) == ["methods", "no_edits"]
+    for (old, new, why) in [("id = \"a\"", "", "needs an id"), ("tags", "tagz", "unknown key tagz"), ("no_edits", "no_edit", "no_edit"), ("\"x\", ", "\"x ", "f.toml")] {
+        let r = try cases_in("f", one.replace(old, new))
+        assert if r is .Err(e) { e.msg.contains(why) } else { false }
+    }
+}
+
+fn expects(text: str) -> std.json.Value fails { Stop } { parsed(text, "expect")? }
+
+/// Whether the first check of `expect` passes.
+fn passes(t: Transcript, expect: str) -> bool fails { Stop } { grade(t, expects(expect)?, "plain")?[0].passed }
+
+test "only what a tool printed counts as observed, and usage adds up" {
+    let sample = "\"# Benchmark checklist\\norder_total: 176.2 ms\""
+    let want = r##"{"observed":["# Benchmark checklist","176.2 ms"]}"##
+    let claude = "{\"type\":\"result\",\"result\":$sample,\"usage\":{\"input_tokens\":12,\"cache_read_input_tokens\":42,\"cache_creation_input_tokens\":3,\"output_tokens\":7}}"
+    let shown = "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"content\":$sample}]}}"
+    let none: Set<str> = Set.new()
+    assert !passes(transcript("claude", claude, none), want)?
+    let c = transcript("claude", "$shown\n$claude", none)
+    assert passes(c, want)? && c.bad_lines == 0
+    assert c.metrics.input_tokens == .Some(12) && c.metrics.cache_read_tokens == .Some(42) && c.metrics.cache_write_tokens == .Some(3) && c.metrics.output_tokens == .Some(7)
+
+    let pi = "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":$sample}],\"usage\":{\"input\":6,\"cacheRead\":21,\"cacheWrite\":1,\"output\":3}}}"
+    let ran = "{\"type\":\"tool_execution_end\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":$sample}]}}"
+    assert !passes(transcript("pi", "$pi\n$pi", none), want)?
+    let p = transcript("pi", "$ran\n$pi\n$pi", none)
+    assert passes(p, want)?
+    assert p.metrics.input_tokens == .Some(12) && p.metrics.cache_read_tokens == .Some(42) && p.metrics.cache_write_tokens == .Some(2) && p.metrics.output_tokens == .Some(6)
+}
+
+fn shell(command: str) -> str {
+    "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"1\",\"name\":\"Bash\",\"input\":{\"command\":${std.json.encode(command)}}}]}}"
+}
+
+test "a skill counts as used when its file is read in the shell" {
+    let known: Set<str> = Set.new()
+    known.insert("how")
+    known.insert(ROUTER.clone())
+    let t = transcript("claude", "${shell("cat .claude/skills/how/SKILL.md")}\n{\"type\":\n${shell("cd .claude/skills/yesh-router && cat playbooks/ship.md")}", known)
+    assert t.methods() == ["how", "ship"] && t.bad_lines == 1
+    assert passes(t, r#"{"methods":["how"]}"#)? && !passes(t, r#"{"not_methods":["ship"]}"#)? && !passes(t, r#"{"no_methods":true}"#)?
+    assert passes(t, r#"{"commands":["^cat .*how"]}"#)?
+}
+
+test "box art in a fenced block is a text diagram; code and file trees are not" {
+    let art = "a -> b\nb -> c\nc -> d\n"
+    assert text_diagrams("x\n```\n$art```\n") == ["a -> b"]
+    assert text_diagrams("```markdown\n```text\n$art```\n```\n").len() == 1
+    assert text_diagrams("```ts\n$art```\n```\n├── a\n├── b\n└── c\n```\n```\na -> b\n```\n").is_empty()
+}
+
+fn staged_modes(dir: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Stop } {
+    let source = "${repo()}/skills"
+    let c = chosen(Pick { only: ["keep-direct"] })?
+    let root = stage(c[0], eval_dir(), source, "$dir/repo")?
+    assert prepare("plain", root)? == "" && prepare("preload", root)?.contains("$root/$ROUTER/playbooks/resume.md")
+    assert prepare("native", root)? == "" && read("$root/$ROUTER/SKILL.md")?.contains("disable-model-invocation: true")
+    assert read("$root/how/SKILL.md")? == read("$source/how/SKILL.md")?
+    assert prepare("minimal", root)?.contains("$ROUTER/SKILL.md")
+    for name in skill_names(root) {
+        let .Some(now) = cut(read("$root/$name/SKILL.md")?, "\n---\n") else { assert false; continue }
+        let .Some(old) = cut(read("$source/$name/SKILL.md")?, "\n---\n") else { assert false; continue }
+        assert now.0.split("disable-model-invocation: true").len() == 2 && now.1 == old.1
+    }
+}
+
+test "each activation mode changes the staged copy's frontmatter and nothing else" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("skills")?
+        let r = try staged_modes(t.path())
+        t.close_quiet()
+        r?
+    }
+}
+
+fn broken_copies(dir: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Stop } {
+    must("cp", ["-R", "${repo()}/skills", "$dir/skills"], "/")?
+    let clean = check(dir)?.0
+    assert clean.is_empty()
+    for (name, old, new, want) in [
+        ("how", "\n---\n", "\n---\n[a](nope.md)\n", "skills/how/SKILL.md: missing target nope.md"),
+        ("how", "\n---\n", "\n---\n[a](../../../x.md)\n", "local link escapes checkout"),
+        ("how", "\n---\n", "\n---\n[a][gone]\n", "gone"),
+        ("yesh-router", "Wait for approval", "Hold", "missing 'Wait for approval'"),
+        ("yesh-router", "../recap/SKILL.md", "../how/SKILL.md", "omits actual target: skills/recap/SKILL.md"),
+    ] {
+        let path = "$dir/skills/$name/SKILL.md"
+        let text = read(path)?
+        write(path, text.replace(old, new))?
+        assert joined(check(dir)?.0, "\n").contains(want)
+        write(path, text)?
+    }
+}
+
+test "the checker passes this repo's skills and names each kind of damage" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("skills")?
+        let r = try broken_copies(t.path())
+        t.close_quiet()
+        r?
+    }
+}
+
+test "links inside code are not links" {
+    provide { std.sys.Host } {
+        assert raw_targets("[a](x.md) and [b](y.md)") == ["x.md", "y.md"]
+        assert visible_lines("a\n```\n[a](x.md)\n```\nb").len() == 2 && !strip_code("see `[a](x.md)`").contains("x.md")
+    }
+}
+
+fn mode_build(dir: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop } {
+    let f = ModeFlags { skills: "${repo()}/skills", out: "$dir/style.md", hook: false, shell: false, attribution: false }
+    assert mode(f)? == 0
+    let text = read(f.out)?
+    assert text.starts_with("---\nname: powerball\n") && text.contains("(${f.skills}/recap/SKILL.md)") && !text.contains("](../")
+    f.check = true
+    assert mode(f)? == 0
+    write(f.out, "$text\nedited\n")?
+    assert mode(f)? == 1
+}
+
+test "the mode is built with absolute links, and an edited copy is reported stale" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("skills")?
+        let r = try mode_build(t.path())
+        t.close_quiet()
+        r?
+    }
+}
+
+test "installing the reminder replaces old copies and keeps other hooks" {
+    provide { std.sys.Host } {
+        let before = parsed(r#"{"model":"x","hooks":{"Stop":[],"UserPromptSubmit":[{"hooks":[{"command":"mine"},{"command":"python3 /old/turn-reminder.py"}]}]}}"#, "t")?
+        let s = Settings { path: "settings.json", root: before, write: true }
+        let script = "${repo()}/skills/$ROUTER/scripts/powerball"
+        s.hook(script)?
+        let after = s.root.encode()
+        assert s.dirty && after.contains("\"mine\"") && after.contains("$script turn") && !after.contains("turn-reminder.py")
+        assert keys_of(s.root) == ["model", "hooks"] && keys_of(field(s.root, "hooks")) == ["Stop", "UserPromptSubmit"]
+        s.hook(script)?
+        assert s.root.encode() == after && s.notes[1] == "turn reminder: installed"
+    }
+}

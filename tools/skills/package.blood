@@ -1,0 +1,5 @@
+Package {
+    name: "skills_tool"
+    version: "0.1.0"
+    entry: "skills_tool.main"
+}

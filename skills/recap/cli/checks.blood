@@ -1,0 +1,209 @@
+namespace recap_cli
+
+const TOOLS: [str; 13] = ["pytest", "vitest", "jest", "eslint", "ruff", "mypy", "tsc", "biome", "shellcheck", "ctest", "tla-chart", "spock", "everystate"]
+const RUNNERS: [str; 28] = ["npm", "pnpm", "yarn", "bun", "bunx", "npx", "cargo", "go", "make", "just", "blood", "uv", "poetry", "node", "deno", "python", "python3", "swift", "xcodebuild", "gradle", "gradlew", "mix", "bundle", "zig", "dotnet", "bash", "sh", "turbo"]
+const LEADS: [str; 9] = ["time", "exec", "sudo", "if", "do", "then", "else", "while", "until"]
+const BAD: [str; 9] = ["fail", "failed", "failure", "failures", "error", "errors", "fatal", "refused", "panicked"]
+const GOOD: [str; 9] = ["pass", "passed", "success", "succeeded", "warning", "warnings", "finding", "findings", "clean"]
+const GOALS: [str; 14] = ["test", "tests", "check", "lint", "typecheck", "type-check", "build", "clippy", "verify", "proof", "doctor", "e2e", "unittest", "vet"]
+
+fn has(list: [str], s: str) -> bool {
+    for x in list { if x == s { return true } }
+    false
+}
+
+fn leaf(path: str) -> str {
+    let parts = path.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+/// Whether a word names a check, as in `test:unit`, `run-tests.sh` or `proof.sh`.
+fn is_goal(word: str) -> bool {
+    let name = leaf(word)
+    for piece in name.replace(":", " ").replace(".", " ").replace("_", " ").replace("-", " ").split(" ") {
+        if has(GOALS, piece) { return true }
+    }
+    has(GOALS, name)
+}
+
+/// The check one simple command runs, such as `cargo test`, or nothing.
+fn check_in(part: str) -> str {
+    let words: Vec<str> = []
+    for w in part.split(" ") {
+        let t = std.text.trim_matches(w, " \t'\"(){}!")
+        if t == "" || (words.is_empty() && (t.contains("=") || has(LEADS, t))) { continue }
+        words.push(t.clone())
+    }
+    if words.is_empty() { return "" }
+    let first = leaf(words[0])
+    let by_path = words[0].contains("/")
+    if has(TOOLS, first) {
+        return if words.len() > 1 && !words[1].contains("/") { "$first ${words[1]}" } else { first }
+    }
+    // A script run by path, or the word a runner is given.
+    if by_path && is_goal(first) { return first }
+    let runner = has(RUNNERS, first)
+    if !runner && !by_path { return "" }
+    for i in 1..std.num.min(words.len(), 6) {
+        let w = words[i].clone()
+        if w.starts_with("-") || w.contains("$") || w.contains("<") { continue }
+        if has(GOALS, w) || (runner && (has(TOOLS, leaf(w)) || is_goal(w))) { return "$first ${leaf(w)}" }
+    }
+    ""
+}
+
+/// The command without heredoc bodies, which are data.
+fn no_heredocs(cmd: str) -> str {
+    let out: Vec<str> = []
+    let until = ""
+    for line in cmd.split("\n") {
+        if until != "" {
+            if line.trim() == until { until = "" }
+            continue
+        }
+        out.push(line.clone())
+        let halves = std.text.splitn(line, "<<", 2)
+        if halves.len() == 2 && !halves[1].starts_with("<") {
+            let rest = std.text.trim_matches(halves[1], "- ")
+            let word = rest.split(" ")[0].clone()
+            until = std.text.trim_matches(word, "'\"").clone()
+        }
+    }
+    std.text.join(out, "\n")
+}
+
+/// One simple command and the operator after it; `end` is empty for the last.
+struct Part { text: str, end: str }
+
+/// Splits a script at its operators, leaving quoted text whole and dropping comments.
+fn parts_of(script: str) -> Vec<Part> {
+    let b = std.bytes.of_str(script)
+    let out: Vec<Part> = []
+    let text = ""
+    let start: u64 = 0
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        let next: u8 = if i + 1 < b.len() { b[i + 1] } else { 0 }
+        let prev: u8 = if i > 0 { b[i - 1] } else { ' ' }
+        if c == '\\' && quote != '\'' {
+            i += 2
+            continue
+        }
+        if quote != 0 {
+            if c == quote { quote = 0 }
+            i += 1
+            continue
+        }
+        if c == '\'' || c == '"' { quote = c }
+        if c == '#' && (prev == ' ' || prev == '\n') {
+            text.push(script[start..i])
+            while i < b.len() && b[i] != '\n' { i += 1 }
+            start = i
+            continue
+        }
+        let redirect = c == '&' && (prev == '>' || next == '>')
+        if c == ';' || c == '\n' || c == '|' || (c == '&' && !redirect) {
+            let size: u64 = if next == c && (c == '|' || c == '&') { 2 } else { 1 }
+            text.push(script[start..i])
+            let end = if c == '\n' { ";" } else { script[i..i + size].clone() }
+            if text.trim() != "" { out.push(Part { text: text.trim().clone(), end: end }) }
+            text = ""
+            i += size
+            start = i
+            continue
+        }
+        i += 1
+    }
+    text.push(script[start..b.len()])
+    if text.trim() != "" { out.push(Part { text: text.trim().clone(), end: "" }) }
+    out
+}
+
+/// A check a command runs. `shown` is whether the command's exit status is also the check's:
+/// a pipe or a later command hides it.
+pub struct Found { pub name: str, pub dir: str, pub shown: bool }
+
+/// Every check in a shell command started in `cwd`.
+pub fn checks_in(cmd: str, cwd: str) -> Vec<Found> {
+    let parts = parts_of(no_heredocs(cmd))
+    let strict = cmd.trim_start().starts_with("set -e")
+    let pipes = cmd.contains("pipefail")
+    let out: Vec<Found> = []
+    let dir = cwd.clone()
+    for i in 0..parts.len() {
+        let part = parts[i].text.clone()
+        if part.starts_with("cd ") {
+            let to = std.text.join([w.clone() for w in part.replace("\"", "").replace("'", "").split(" ")[1..]], " ")
+            dir = if to.starts_with("/") || to.starts_with("$") || to.starts_with("~") { to } else { std.path.normalize("$dir/$to") }
+            continue
+        }
+        let name = check_in(part)
+        if name == "" { continue }
+        let shown = true
+        for j in i..parts.len() {
+            shown = shown && match parts[j].end {
+                "" | "&&" => true
+                ";" => strict || j + 1 == parts.len()
+                "|" => pipes
+                _ => false
+            }
+        }
+        out.push(Found { name: safe(name, 60), dir: dir.clone(), shown: shown })
+    }
+    out
+}
+
+fn is_count(w: str) -> bool {
+    for c in std.bytes.of_str(w) { if !std.text.is_ascii_digit(c) { return false } }
+    w != ""
+}
+
+/// Whether a line states a verdict: 0 no, 1 yes, 2 yes and it is a failure.
+fn verdict(line: str) -> u8 {
+    let low = std.text.lower(line)
+    if low.contains(": error") { return 2 }
+    let words: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..low.len() + 1 {
+        if i < low.len() && std.text.is_ascii_alnum(std.text.byte(low, i)) { continue }
+        if i > from { words.push(low[low.floor_char_boundary(from)..low.floor_char_boundary(i)].clone()) }
+        from = i + 1
+    }
+    if words.is_empty() { return 0 }
+    let found: u8 = 0
+    for i in 0..words.len() {
+        let counted = (i > 0 && is_count(words[i - 1])) || (i + 1 < words.len() && is_count(words[i + 1]))
+        if !counted { continue }
+        if has(BAD, words[i]) {
+            // `3 failed` or `failed=3`, whichever way round this tool writes it.
+            let n = if i > 0 && is_count(words[i - 1]) { words[i - 1].clone() } else { words[i + 1].clone() }
+            if std.text.trim_matches(n, "0") != "" { return 2 }
+            found = 1
+        } else if has(GOOD, words[i]) { found = 1 }
+    }
+    if found == 0 && has(BAD, words[0]) { return 2 }
+    if found == 0 && (has(GOOD, words[0]) || words[0] == "ok") { return 1 }
+    found
+}
+
+/// The line of output that best shows how a check went: the last failure, else the last verdict.
+pub fn evidence(out: str) -> str {
+    let last = ""
+    let good = ""
+    let bad = ""
+    for line in out.split("\n") {
+        let t = line.trim()
+        if t == "" || t.starts_with("Shell cwd was reset") { continue }
+        last = t.clone()
+        match verdict(t) {
+            0 => {}
+            1 => { good = t.clone() }
+            _ => { bad = t.clone() }
+        }
+    }
+    if bad != "" { return safe(bad, 110) }
+    if good != "" { return safe(good, 110) }
+    if last == "" { "no output" } else { "no verdict in the output; it ends: ${safe(last, 70)}" }
+}

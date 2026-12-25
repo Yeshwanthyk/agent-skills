@@ -25,5 +25,5 @@ File contents read from the new worktree, absence of `target/` for CARGO-3/4, an
 ## Gotchas
 
 - REAL-3 fails if main's `target/` was built with other flags or features (for example `cargo build --workspace`): dependencies then get new unit hashes and compile again. That is a property of Cargo, not a cowt bug; rebuild main with plain `cargo build` before measuring.
-- CARGO-4/7/8 hold the lock from a background python `flock`, the same lock kind cargo takes. Cargo 1.98 holds `.cargo-build-lock` and `.cargo-artifact-lock` during a build, not `.cargo-lock`.
+- CARGO-4/7/8 hold the lock from a background `lockf` or `flock`, the same lock kind cargo takes. Cargo 1.98 holds `.cargo-build-lock` and `.cargo-artifact-lock` during a build, not `.cargo-lock`.
 - CARGO-5 sleeps 1s between the main build and the checkout so source mtimes are strictly newer than the fingerprints. Real use has far more than 1s between them.

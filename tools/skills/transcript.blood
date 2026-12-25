@@ -1,0 +1,377 @@
+/// Reads what an agent did from its transcript. Claude Code and pi become the same list of events,
+/// so grading never depends on a host's tool names. A skill counts as used when the agent called the
+/// skill tool, read a staged skill file (by tool or shell), or named one in a brief to another agent.
+namespace skills_tool
+
+@derive(std.Eq, Copy)
+pub enum Did { Skill, Read, Edit, Shell, Delegate, Tool }
+
+pub struct Event {
+    pub did: Did
+    /// The skill, the file path, or the tool.
+    pub name: str
+    /// A command, brief or tool input, shortened.
+    pub detail: str = ""
+}
+
+@derive(std.Json)
+pub struct Metrics {
+    pub model: Option<str> = .None
+    pub input_tokens: Option<u64> = .None
+    pub cache_read_tokens: Option<u64> = .None
+    pub cache_write_tokens: Option<u64> = .None
+    pub output_tokens: Option<u64> = .None
+    pub cost_usd: Option<f64> = .None
+    pub turns: Option<u64> = .None
+    pub duration_s: Option<f64> = .None
+    /// How Claude Code says the run ended.
+    pub stop: Option<str> = .None
+    pub timed_out: Option<bool> = .None
+}
+
+pub struct Transcript {
+    pub events: Vec<Event> = []
+    pub final_text: str = ""
+    /// Every top-level reply, in order.
+    pub texts: Vec<str> = []
+    /// Tool results at the top level.
+    pub outputs: Vec<str> = []
+    /// Skills the host listed at the start; Claude Code only.
+    pub discovered: u64 = 0
+    pub metrics: Metrics = Metrics {}
+    pub error: str = ""
+    /// Lines that were not the JSON expected.
+    pub bad_lines: u64 = 0
+}
+
+pub fn Transcript.named(t: Transcript, did: Did) -> Vec<str> {
+    let out: Set<str> = Set.new()
+    for e in t.events { if e.did == did { let _ = out.insert(e.name.clone()) } }
+    let names: Vec<str> = [n.clone() for n in out.items()]
+    names.sort()
+    names
+}
+
+/// Skills, and router playbooks reached by reading their file.
+pub fn Transcript.methods(t: Transcript) -> Vec<str> {
+    let out = t.named(.Skill)
+    for f in t.named(.Read) { if f.contains("/playbooks/") { add_new(mut out, stem(f)) } }
+    out.sort()
+    out
+}
+
+fn is_slug(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' }
+
+/// The end of the path characters that start at `at`.
+fn path_end(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() {
+        let c = std.text.scalar_at(s, i)
+        if !wordy(c) && c != '.' && c != '/' && c != '-' { break }
+        i += std.text.scalar_len(s.byte(i))
+    }
+    i
+}
+
+/// The end of the longest `….md` path at `at`, with something before the extension.
+fn md_end(s: str, at: u64) -> Option<u64> {
+    let run = s[at..path_end(s, at)].clone()
+    let dot = try { run.rfind(".md")? } catch { std.NotFound { .. } => 0 }
+    if dot > 0 { .Some(at + dot + 3) } else { .None }
+}
+
+fn Transcript.loads(mut t: Transcript, name: str, rest: str) {
+    t.events.push(Event { did: .Read, name: "$name/$rest" })
+    if rest == "SKILL.md" { t.events.push(Event { did: .Skill, name: name.clone() }) }
+}
+
+/// Staged skill files named in a path, command or brief: `.claude/skills/how/SKILL.md`, or `how/SKILL.md`
+/// after a `cd`. A bare `playbooks/x.md` is the router's.
+fn Transcript.refs(mut t: Transcript, s: str, known: Set<str>) {
+    let at: u64 = 0
+    while at < s.len() {
+        let from = at
+        while at < s.len() && is_slug(s.byte(at)) { at += 1 }
+        let edge = from == 0 || is_blank(s.byte(from - 1)) || s.byte(from - 1) == '/' || s.byte(from - 1) == '"' || s.byte(from - 1) == '\'' || s.byte(from - 1) == '='
+        if at == from || at >= s.len() || s.byte(at) != '/' || !edge || s.byte(from) == '-' {
+            if at == from { at += 1 }
+            continue
+        }
+        let name = s[from..at].clone()
+        let rest_at = at + 1
+        at += 1
+        // Inside another skill's folder, which already counted.
+        if from > 0 && s.byte(from - 1) == '/' {
+            let up = from - 1
+            while up > 0 && is_slug(s.byte(up - 1)) { up -= 1 }
+            if known.contains(s[up..from - 1].clone()) { continue }
+        }
+        let .Some(end) = md_end(s, rest_at) else { continue }
+        let rest = s[rest_at..end].clone()
+        if name == "playbooks" { if known.contains(ROUTER) { t.loads(ROUTER, "playbooks/$rest") } } else if known.contains(name) { t.loads(name, rest) }
+    }
+}
+
+fn ends_word(b: u8) -> bool { is_blank(b) || b == ';' || b == '&' || b == '|' || b == '"' || b == '\'' }
+
+fn is_ident(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' }
+
+/// `cd …` in a command: where it starts, where its folder ends, and the folder's last name.
+fn folders(cmd: str) -> Vec<(u64, u64, str)> {
+    let out: Vec<(u64, u64, str)> = []
+    let at: u64 = 0
+    while std.text.find_sub_in(cmd, at, cmd.len(), "cd") is .Some(i) {
+        at = i + 2
+        let from = skip_blank(cmd, at)
+        if from == at || (i > 0 && is_ident(cmd.byte(i - 1))) { continue }
+        if from < cmd.len() && (cmd.byte(from) == '"' || cmd.byte(from) == '\'') { from += 1 }
+        let end = from
+        while end < cmd.len() && !ends_word(cmd.byte(end)) { end += 1 }
+        if end == from { continue }
+        out.push((i, end, leaf(cmd[from..end].clone())))
+        at = end
+    }
+    out
+}
+
+/// `cd .claude/skills/<name> && cat SKILL.md`: bare files read inside a skill folder.
+fn Transcript.cd_refs(mut t: Transcript, cmd: str, known: Set<str>) {
+    let cds = folders(cmd)
+    for n in 0..cds.len() {
+        let (_, from, name) = cds[n].clone()
+        if !known.contains(name) { continue }
+        let end = if n + 1 < cds.len() { cds[n + 1].0 } else { cmd.len() }
+        let part = cmd[from..end].clone()
+        let i: u64 = 0
+        while i < part.len() {
+            let stop_at = path_end(part, i)
+            if stop_at == i {
+                i += std.text.scalar_len(part.byte(i))
+                continue
+            }
+            if std.text.matches_at(part, i, "SKILL.md") { t.loads(name, "SKILL.md") } else if std.text.matches_at(part, i, "references/") {
+                if md_end(part, i + "references/".len()) is .Some(e) { t.loads(name, part[i..e].clone()) }
+            }
+            i = stop_at
+        }
+    }
+}
+
+/// `S=.claude/skills/x; cat $S/SKILL.md`: the command with its own plain variables filled in.
+fn expanded(cmd: str) -> str {
+    let vars: Map<str, str> = Map.new()
+    let i: u64 = 0
+    while std.text.find_sub_in(cmd, i, cmd.len(), "=") is .Some(eq) {
+        i = eq + 1
+        let from = eq
+        while from > 0 && is_ident(cmd.byte(from - 1)) { from -= 1 }
+        if from == eq || std.text.is_ascii_alnum(cmd.byte(from)) && cmd.byte(from) <= '9' { continue }
+        if from > 0 && !is_blank(cmd.byte(from - 1)) && cmd.byte(from - 1) != ';' && cmd.byte(from - 1) != '&' && cmd.byte(from - 1) != '|' && cmd.byte(from - 1) != '(' { continue }
+        let quote = i < cmd.len() && (cmd.byte(i) == '"' || cmd.byte(i) == '\'')
+        let start = if quote { i + 1 } else { i }
+        let end = start
+        while end < cmd.len() && !ends_word(cmd.byte(end)) && cmd.byte(end) != '`' && cmd.byte(end) != '$' { end += 1 }
+        let after = end
+        if quote {
+            if end >= cmd.len() || cmd.byte(end) != cmd.byte(i) { continue }
+            after = end + 1
+        }
+        let closed = after >= cmd.len() || is_blank(cmd.byte(after)) || cmd.byte(after) == ';' || cmd.byte(after) == '&' || cmd.byte(after) == '|' || cmd.byte(after) == ')'
+        if end == start || !closed { continue }
+        vars.insert(cmd[from..eq].clone(), cmd[start..end].clone())
+        i = after
+    }
+    if vars.len() == 0 { return cmd.clone() }
+    let out = ""
+    let done: u64 = 0
+    let at: u64 = 0
+    while std.text.find_sub_in(cmd, at, cmd.len(), "$$") is .Some(d) {
+        at = d + 1
+        let braced = at < cmd.len() && cmd.byte(at) == '{'
+        let from = if braced { at + 1 } else { at }
+        let end = from
+        while end < cmd.len() && is_ident(cmd.byte(end)) { end += 1 }
+        if braced && (end >= cmd.len() || cmd.byte(end) != '}') { continue }
+        let .Some(value) = vars.lookup(cmd[from..end].clone()) else { continue }
+        out.push(cmd[done..d])
+        out.push(value)
+        done = if braced { end + 1 } else { end }
+        at = done
+    }
+    out.push(cmd[done..cmd.len()])
+    out
+}
+
+fn text_of(c: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    let .Some(v) = c.opt_field(key)? else { return "" }
+    if v.kind()? == .Str { v.as_str()? } else { "" }
+}
+
+/// The first of two fields that holds text.
+fn either(c: std.json.Cursor, a: str, b: str) -> str fails { std.json.Bad } {
+    let first = text_of(c, a)?
+    if first != "" { first } else { text_of(c, b)? }
+}
+
+fn Transcript.tool(mut t: Transcript, tool: str, input: Option<std.json.Cursor>, known: Set<str>) fails { std.json.Bad } {
+    let inp = input ?? std.json.Cursor.new(std.bytes.of_str("{}"))
+    let kind = std.text.ascii_lower_str(tool)
+    if kind == "skill" {
+        let parts: Vec<str> = [p.clone() for p in either(inp, "skill", "name")?.split(":")]
+        t.events.push(Event { did: .Skill, name: parts[parts.len() - 1].clone() })
+    } else if kind == "read" || kind == "view" {
+        let path = either(inp, "file_path", "path")?
+        let before_refs = t.events.len()
+        t.refs(path, known)
+        if t.events.len() == before_refs { t.events.push(Event { did: .Tool, name: tool.clone(), detail: path }) }
+    } else if kind == "edit" || kind == "write" || kind == "multiedit" || kind == "notebookedit" {
+        t.events.push(Event { did: .Edit, name: in_repo(either(inp, "file_path", "path")?) })
+    } else if kind == "bash" {
+        let cmd = text_of(inp, "command")?
+        let seen = expanded(cmd)
+        t.events.push(Event { did: .Shell, name: "bash", detail: first_chars(cmd, 300) })
+        t.refs(seen, known)
+        t.cd_refs(seen, known)
+    } else if kind == "agent" || kind == "task" || kind == "subagent" {
+        let brief = either(inp, "prompt", "task")?
+        t.events.push(Event { did: .Delegate, name: tool.clone(), detail: first_chars(brief, 300) })
+        t.refs(brief, known)
+    } else {
+        t.events.push(Event { did: .Tool, name: tool.clone(), detail: first_chars(std.text.from_utf8_lossy(inp.raw()?.to_vec()), 200) })
+    }
+}
+
+/// An edited path relative to the case's workspace, as git reports it.
+fn in_repo(path: str) -> str {
+    let .Some(p) = cut(path, "/skilleval-") else { return path.clone() }
+    let .Some(q) = cut(p.1, "/") else { return path.clone() }
+    if q.1.starts_with("repo/") { q.1["repo/".len()..q.1.len()].clone() } else { path.clone() }
+}
+
+/// A tool result: plain text, or a list with text parts.
+fn Transcript.result(mut t: Transcript, content: Option<std.json.Cursor>) fails { std.json.Bad } {
+    let .Some(c) = content else { return }
+    if c.kind()? == .Str { t.outputs.push(c.as_str()?) }
+    if c.kind()? != .Array { return }
+    let it = c
+    while it.next_elem()? is .Some(b) {
+        if b.kind()? == .Object && text_of(b, "type")? == "text" { t.outputs.push(text_of(b, "text")?) }
+    }
+}
+
+fn plus(total: Option<u64>, usage: std.json.Cursor, key: str) -> Option<u64> fails { std.json.Bad } {
+    let .Some(v) = usage.opt_field(key)? else { return total }
+    if v.kind()? != .Number { return total }
+    .Some((total ?? 0) + v.as_u64()?)
+}
+
+/// `x` rounded to `n` decimals.
+pub fn rounded(x: f64, n: u64) -> f64 {
+    try { std.num.parse_f64(std.text.fmt_f64_fixed_ties_even(x, n))? } catch { std.Malformed { .. } => x }
+}
+
+/// One line of `claude -p --output-format stream-json --verbose`.
+fn Transcript.claude(mut t: Transcript, msg: std.json.Cursor, known: Set<str>) fails { std.json.Bad } {
+    let kind = text_of(msg, "type")?
+    if kind == "system" && text_of(msg, "subtype")? == "init" {
+        t.metrics.model = .Some(text_of(msg, "model")?)
+        t.discovered = 0
+        if msg.opt_field("skills")? is .Some(skills) {
+            let it = skills
+            while it.next_elem()? is .Some(_) { t.discovered += 1 }
+        }
+    }
+    let top = text_of(msg, "parent_tool_use_id")? == ""
+    if kind == "assistant" || (kind == "user" && top) {
+        let .Some(m) = msg.opt_field("message")? else { return }
+        let .Some(content) = m.opt_field("content")? else { return }
+        if content.kind()? != .Array { return }
+        let it = content
+        while it.next_elem()? is .Some(item) {
+            if item.kind()? != .Object { continue }
+            let part = text_of(item, "type")?
+            if kind == "user" {
+                if part == "tool_result" { t.result(item.opt_field("content")?)? }
+            } else if part == "tool_use" {
+                t.tool(text_of(item, "name")?, item.opt_field("input")?, known)?
+            } else if part == "text" && top {
+                t.final_text = text_of(item, "text")?
+                t.texts.push(t.final_text.clone())
+            }
+        }
+    }
+    if kind != "result" { return }
+    if msg.opt_field("usage")? is .Some(u) {
+        t.metrics.input_tokens = plus(t.metrics.input_tokens, u, "input_tokens")?
+        t.metrics.cache_read_tokens = plus(t.metrics.cache_read_tokens, u, "cache_read_input_tokens")?
+        t.metrics.cache_write_tokens = plus(t.metrics.cache_write_tokens, u, "cache_creation_input_tokens")?
+        t.metrics.output_tokens = plus(t.metrics.output_tokens, u, "output_tokens")?
+    }
+    let result = text_of(msg, "result")?
+    if result != "" { t.final_text = result.clone() }
+    t.metrics.cost_usd = msg.opt_f64("total_cost_usd")?
+    t.metrics.turns = msg.opt_u64("num_turns")?
+    t.metrics.duration_s = .Some(rounded(msg.f64_or("duration_ms", 0.0)? / 1000.0, 1))
+    t.metrics.stop = msg.opt_str("subtype")?
+    if msg.bool_or("is_error", false)? { t.error = if result != "" { result } else { text_of(msg, "subtype")? } }
+}
+
+/// One line of `pi -p --mode json`. `seen` holds the tool calls already counted.
+fn Transcript.pi(mut t: Transcript, msg: std.json.Cursor, known: Set<str>, mut seen: Set<str>) fails { std.json.Bad } {
+    let kind = text_of(msg, "type")?
+    if kind == "tool_execution_start" {
+        if seen.insert(text_of(msg, "toolCallId")?) { t.tool(text_of(msg, "toolName")?, msg.opt_field("args")?, known)? }
+    }
+    if kind == "tool_execution_end" {
+        if msg.opt_field("result")? is .Some(r) { if r.kind()? == .Object { t.result(r.opt_field("content")?)? } }
+    }
+    if kind != "message_end" { return }
+    let .Some(m) = msg.opt_field("message")? else { return }
+    if text_of(m, "role")? != "assistant" { return }
+    let texts: Vec<str> = []
+    if m.opt_field("content")? is .Some(content) {
+        let it = content
+        while it.next_elem()? is .Some(item) {
+            let part = text_of(item, "type")?
+            if part == "toolCall" {
+                if seen.insert(text_of(item, "id")?) { t.tool(text_of(item, "name")?, item.opt_field("arguments")?, known)? }
+            } else if part == "text" { texts.push(text_of(item, "text")?) }
+        }
+    }
+    if !texts.is_empty() {
+        t.final_text = joined(texts, "\n")
+        t.texts.push(t.final_text.clone())
+    }
+    if m.opt_field("usage")? is .Some(u) {
+        t.metrics.input_tokens = plus(t.metrics.input_tokens, u, "input")?
+        t.metrics.cache_read_tokens = plus(t.metrics.cache_read_tokens, u, "cacheRead")?
+        t.metrics.cache_write_tokens = plus(t.metrics.cache_write_tokens, u, "cacheWrite")?
+        t.metrics.output_tokens = plus(t.metrics.output_tokens, u, "output")?
+        if u.opt_field("cost")? is .Some(cost) {
+            let total = cost.f64_or("total", 0.0)?
+            if total > 0.0 { t.metrics.cost_usd = .Some(rounded((t.metrics.cost_usd ?? 0.0) + total, 4)) }
+        }
+    }
+    t.metrics.turns = .Some((t.metrics.turns ?? 0) + 1)
+    t.metrics.model = .Some(text_of(m, "model")?)
+    if text_of(m, "stopReason")? == "error" {
+        let why = text_of(m, "errorMessage")?
+        t.error = if why != "" { why } else { "error" }
+    }
+}
+
+/// The whole transcript. Lines that are not the JSON expected are skipped: a stopped run ends mid-line.
+pub fn transcript(harness: str, stream: str, known: Set<str>) -> Transcript {
+    let t = Transcript {}
+    let seen: Set<str> = Set.new()
+    for line in stream.split("\n") {
+        if !line.starts_with("{") { continue }
+        let msg = std.json.Cursor.new(std.bytes.of_str(line))
+        let read_ok = try {
+            if harness == "pi" { t.pi(msg, known, mut seen)? } else { t.claude(msg, known)? }
+            true
+        } catch { std.json.Bad { .. } => false }
+        if !read_ok { t.bad_lines += 1 }
+    }
+    t
+}

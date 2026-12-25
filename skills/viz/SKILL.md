@@ -21,26 +21,22 @@ ok: edit > save => done
 
 Paths create edges. Add `a -> b: payload` only for labels or message order, `~>` for async. Append `| payload | narration` to a path for replay. Use one graph with named paths for related stories. Prefix changes with `+` or `-`. Cite code with `@path:line`, ground numbers in measurements and mark uncertain items `?`.
 
-Use `view: seq` for ordered messages or `view: states` for lifecycles under the graph heading. For unfamiliar syntax, run `python3 <viz>/scripts/viz.py example VIEW` for just one example:
+Use `view: seq` for ordered messages or `view: states` for lifecycles under the graph heading. For unfamiliar syntax, run `<viz>/scripts/viz example VIEW` for just one example:
 
-- Graphs: `flow`, `seq`, `states`, `ranked` (columns), `stack`, `sankey` (volume).
+- Graphs: `flow` (above), `seq`, `states`, `ranked` (columns), `stack`, `sankey` (volume).
 - Charts: `timing` (overlap), `gantt` (critical path), `hist`, `retries`, `stock` (levels), `waits` (locks), `causes`, `board`.
-- Calls: `tree`, `diff`. Redirect `viz.py calltree --entry NAME` or `viz.py calldiff BASE HEAD --max-depth 4 PATH` into the file.
+- Calls: `tree`, `diff`. Redirect `viz calltree --entry NAME` or `viz calldiff BASE HEAD --max-depth 4 PATH` into the file.
 
-For drawing walkthroughs, coverage or advanced layouts, read just the matching [grammar](references/grammar.md) section. For extra [chart options](references/charts.md), look up the chart by name.
+For drawing walkthroughs, coverage, layouts or chart options, run `viz help TOPIC` (`viz help` lists them). It prints just that part of the [grammar](references/grammar.md) and [charts](references/charts.md).
 
 ## Show it
 
-`viz.py` below means `python3 <viz>/scripts/viz.py`. Keep renderer code, generated HTML and raw traces out of model context. Redirect large outputs to files.
+`viz` below means `<viz>/scripts/viz` (`viz --help` lists every command). Every command takes a file, or `-` for stdin, which it saves to `/tmp/viz/TITLE.viz`. To change a diagram, edit the lines in that file and rerun. Keep renderer code, generated HTML and raw traces out of model context.
 
-- **T3** with `html_render`: send this wrapper with the data to `html_preview`, inspect the result, then reuse it in `html_render`. If the CDN fails, use the local page.
-  ```html
-  <script src="https://cdn.jsdelivr.net/gh/Yeshwanthyk/agent-skills@ae0dcfc76376bca3cd7370863f142818e928b9df/skills/viz/assets/viz.js"></script>
-  <script type="text/viz">…</script>
-  ```
-- **Local**: save once to `/tmp/viz/NAME.viz`. In Rex with rexer, run `rexer viz FILE.viz` ([controls](references/terminal.md)). Otherwise `viz.py html FILE.viz --open` checks and opens the standalone page. In pi prefer glimpse when available. Report the path.
-- **Export**: `viz.py png FILE.viz -o FILE.png` for one section. For a self-contained page, add `text/viz` blocks and a final `<script data-viz></script>`, then run `viz.py inline PAGE.html`.
+- **T3** with `html_render`: `viz page FILE.viz` prints the path of a ready page, its height, and any overlap, clipped text or sideways scrolling it found. Fix those, then pass the path and height to `html_render`. The page is already measured, so use `html_preview` only when it says `not measured` or the layout is new to you.
+- **Local**: in Rex with rexer, run `rexer viz FILE.viz` ([controls](references/terminal.md)). Otherwise `viz html FILE.viz --open` checks and opens the standalone page. In pi prefer glimpse when available. Report the path.
+- **Export**: `viz png FILE.viz -o FILE.png` for one section. For a self-contained page, add `text/viz` blocks and a final `<script data-viz></script>`, then run `viz inline PAGE.html`.
 
 ## Completion
 
-Fix parse errors. Use `viz.py check --refs FILE.viz` for code citations. Inspect the actual view or screenshot and disclose any gap. Let the visual carry the structure. Add only the takeaway and material limits.
+Fix parse errors. Use `viz check --refs FILE.viz` for code citations. For local and exported views, inspect the result. Disclose any gap. Let the visual carry the structure. Add only the takeaway and material limits.

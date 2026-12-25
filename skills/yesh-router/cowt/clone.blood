@@ -1,0 +1,81 @@
+/// Copy-on-write cloning: prepared out of sight, then moved into place in one step.
+namespace cowt_cli
+
+const RENAME_EXCL: u32 = 4
+const NO_CLONE: str = "needs APFS or a reflink filesystem"
+
+/// Snapshots a btrfs subvolume, or reflinks each top-level entry with 8 workers (16 were slower). Never a full copy.
+const LINUX_CLONE: str = r#"
+if [ -d "$1" ] && [ ! -L "$1" ]; then
+  [ "$(stat -f -c %T "$1")$(stat -c %i "$1")" = btrfs256 ] && btrfs subvolume snapshot "$1" "$2" >/dev/null 2>&1 && exit
+  mkdir "$2" && find "$1" -mindepth 1 -maxdepth 1 -print0 | xargs -0 -r -P 8 -n 4 cp -R -P --reflink=always -t "$2"
+else
+  cp -R -P --reflink=always "$1" "$2"
+fi"#
+
+pub shareable extern service Darwin {
+    // One call clones a whole directory: about 1s for 80k files, against 10s file by file.
+    fn clonefile(from: std.ffi.CStr, to: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "clonefile";
+}
+
+/// Everything a command may touch.
+pub bundle System = { std.sys.Host, std.sys.FsSys, std.tasks.PoolTasks, Darwin }
+
+/// Clones one file or directory to a path that does not exist yet. macOS follows a link unless `keep_link`.
+pub fn clone(from: str, to: str, keep_link: bool) -> bool needs { Darwin, std.sys.Process } {
+    if std.os.target() is .MacOs {
+        provide { std.mem.Arena } {
+            let (a, b): (Option<std.ffi.CStr>, Option<std.ffi.CStr>) = (try std.ffi.CStr.from_str(from), try std.ffi.CStr.from_str(to))
+            let .Some(source) = a else { return false }
+            let .Some(copy) = b else { return false }
+            let done: Option<i32> = try Darwin.clonefile(source, copy, if keep_link { 1 } else { 0 })
+            return done is .Some(_)
+        }
+    }
+    output("/bin/sh", ["-c", LINUX_CLONE.clone(), "sh", from.clone(), to.clone()]) is .Some(_)
+}
+
+fn discard(path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    if !present(path) { return }
+    let r = try std.sys.Fs.remove_tree(path)
+    if r is .Err(_) { say("could not remove $path") }
+}
+
+/// One directory or file on its way from a donor checkout to the same place in a worktree.
+pub struct Job {
+    donor: str,
+    tree: str,
+    rel: str,
+    /// Where the copy is prepared, on the worktree's disk.
+    stage: str,
+}
+
+/// Clones into the stage, repairs a virtual environment there, then moves it into the worktree.
+/// A failure leaves nothing behind.
+pub fn place(j: Job) needs { System } fails { Stop } {
+    discard(j.stage)
+    let r = try staged(j)
+    let .Err(e) = r else { return }
+    discard(j.stage)
+    fail Stop { msg: "clone failed for ${j.rel} (${e.msg})" }
+}
+
+fn staged(j: Job) needs { System } fails { Stop } {
+    if !clone("${j.donor}/${j.rel}", j.stage, false) { fail Stop { msg: NO_CLONE.clone() } }
+    if is_file("${j.stage}/pyvenv.cfg") {
+        let r = try repair(j)
+        if r is .Err(e) { fail Stop { msg: "could not repair ${e.path}" } }
+    }
+    if !move_new(j.stage, "${j.tree}/${j.rel}") { fail Stop { msg: "something else created it meanwhile" } }
+}
+
+/// Moves a path to a name nothing has yet.
+fn move_new(from: str, to: str) -> bool needs { std.sys.Fs, std.sys.FsSys } {
+    if std.os.target() is .MacOs {
+        let r = try std.sys.FsSys.renamex_np(from, to, RENAME_EXCL)
+        return r is .Ok(_)
+    }
+    if present(to) { return false }
+    let r = try std.sys.Fs.rename(from, to)
+    r is .Ok(_)
+}

@@ -1,0 +1,95 @@
+/// The schema-diff card. Every mark comes from comparing the base and head field lists.
+namespace pr_cards
+
+/// Characters of unchanged field names before the grey line ends in "…".
+const GREY_MAX: u64 = 120
+
+struct Field { name: str, kind: str }
+
+/// The object's string members, in file order; `.None` when the side is null or absent.
+fn side(table: std.json.Cursor, key: str) -> Option<Vec<Field>> fails { std.json.Bad } {
+    let .Some(c) = table.opt_field(key)? else { return .None }
+    let out: Vec<Field> = []
+    let at = c
+    while at.next_field()? is .Some(f) { out.push(Field { name: f.key_str()?, kind: f.value.as_str()? }) }
+    .Some(out)
+}
+
+fn find(fields: [Field], name: str) -> Option<str> {
+    for f in fields { if f.name == name { return .Some(f.kind.clone()) } }
+    .None
+}
+
+fn row(mark: str, f: Field, note: str) -> str {
+    let label = esc("${f.name} ${f.kind}".trim())
+    "<div class=\"row $mark\"><span class=\"n\">$label</span><span class=\"d\">${esc(note)}</span></div>"
+}
+
+priv fn header(name: str, pill: str, fresh: bool, gone: bool) -> str {
+    let more = if pill.is_empty() { "" } else { " · $pill" }
+    if gone { return "<div class=\"hd gone\"><span class=\"nm\">$name</span><span class=\"pill del\">deleted$more</span></div>" }
+    if fresh { return "<div class=\"hd new\">+ $name<span class=\"pill add\">new$more</span></div>" }
+    if pill.is_empty() { return "<div class=\"hd\">$name</div>" }
+    "<div class=\"hd\">$name<span class=\"pill\">$pill</span></div>"
+}
+
+fn grey(same: Vec<str>) -> str {
+    if same.is_empty() { return "" }
+    let line = ""
+    for name in same {
+        let next = if line.is_empty() { name.clone() } else { "$line, $name" }
+        if next.char_count() > GREY_MAX {
+            line.push(", …")
+            break
+        }
+        line = next
+    }
+    "<div class=\"row base\"><span class=\"n\">${esc(line)}</span></div>"
+}
+
+fn table_card(t: std.json.Cursor) -> str fails { std.json.Bad, Stop } {
+    let name = t.field("name")?.as_str()?
+    let old = side(t, "base")?
+    let new = side(t, "head")?
+    let head_html = header(esc(name), esc(t.str_or("pill", "")?), old is .None, new is .None)
+    let base = old ?? []
+    let head = new ?? []
+    let notes = side(t, "notes")? ?? []
+    let unknown = [n.name.clone() for n in notes if find(base, n.name) is .None && find(head, n.name) is .None]
+    if !unknown.is_empty() { stop("$name: notes for fields in neither base nor head: ${std.text.join(unknown, ", ")}")? }
+
+    let same: Vec<str> = []
+    let rows = ""
+    for f in base {
+        let note = find(notes, f.name) ?? ""
+        match find(head, f.name) {
+            .None => { rows.push(row("rem", f, note)) }
+            .Some(now) => {
+                if now == f.kind {
+                    same.push(f.name.clone())
+                    continue
+                }
+                let was = if f.kind.is_empty() { "(none)" } else { f.kind.clone() }
+                rows.push(row("chg", Field { name: f.name.clone(), kind: now.clone() }, if note.is_empty() { "was $was" } else { note }))
+            }
+        }
+    }
+    for f in head { if find(base, f.name) is .None { rows.push(row("add", f, find(notes, f.name) ?? "")) } }
+    "<div class=\"card\">$head_html${grey(same)}$rows</div>"
+}
+
+fn tables(src: str) -> str fails { std.json.Bad, Stop } {
+    let spec = std.json.Cursor.new(std.bytes.of_str(src))
+    let base_ref = spec.str_or("base_ref", "")?
+    if base_ref.is_empty() { stop("schema: base_ref is required (the PR's base branch, e.g. master); marks are relative to it")? }
+    let cards = ""
+    let at = spec.field("tables")?
+    while at.next_elem()? is .Some(t) { cards.push(table_card(t)?) }
+    "<div class=\"grid\">$cards</div><div class=\"legend\"><b class=\"a\">+ added</b><b class=\"r\">− removed</b><b class=\"c\">~ changed</b><b>vs ${esc(base_ref)} · grey: unchanged</b></div>"
+}
+
+pub fn schema(src: str, path: str) -> str fails { Stop } {
+    try { tables(src)? } catch {
+        Stop { msg } => { fail Stop { msg } }
+        bad => { fail Stop { msg: "$path: ${bad.format_in(std.bytes.of_str(src))}" } } }
+}

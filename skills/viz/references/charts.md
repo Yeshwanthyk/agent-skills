@@ -2,7 +2,9 @@
 
 `timing`, `gantt`, `hist`, `retries`, `causes`, `board`, `stock` and `waits` are their own `==` sections, not graphs; each section below is complete on its own. Header lines (`title`, `base`, `theme`) and the CDN page are as in the [grammar](grammar.md). Each draws one chart that scales to its frame, with a readout top right and a detail line under it. Statuses use the same prefixes everywhere: `+` ok or done, `!` fails or blocked, `*` or `~` in progress or at risk, `?` unknown. `@ref` and `# note` work on every row.
 
-**Timing**: what runs at the same time. Use it for races, lock waits and overlapping retries.
+## Timing
+
+What runs at the same time. Use it for races, lock waits and overlapping retries.
 
 ```text
 == timing Two workers, one row lock
@@ -16,7 +18,9 @@ worker: Retry worker
 
 A cursor reads out every lane's state at that moment. Hover or drag to move it, or press ▶ to sweep it. It starts in the first failing window.
 
-**Gantt**: where time goes, and which chain bounds it.
+## Gantt
+
+Where time goes, and which chain bounds it.
 
 ```text
 == gantt Checkout request
@@ -31,7 +35,9 @@ To compare with an older run, end a changed row with `was 140ms` or `was 60..200
 
 The critical path (from the row that ends last, back through whichever row it waits on ends latest) is filled. Slack before the next row that waits on a bar is dotted. Hovering a bar fades everything it doesn't wait on.
 
-**Hist**: a latency distribution, to tell a slow tail from everything slowing down.
+## Hist
+
+A latency distribution, to tell a slow tail from everything slowing down.
 
 ```text
 == hist Checkout latency
@@ -44,7 +50,9 @@ budget: 600
 
 p50, p90 and p99 are interpolated from the buckets and marked `≈`; a `pNN:` line replaces one with a measured value.
 
-**Retries**: attempts per client, against the backoff policy.
+## Retries
+
+Attempts per client, against the backoff policy.
 
 ```text
 == retries Charge card
@@ -57,7 +65,9 @@ a: client A @payments/retry.py:12
 
 Each retry is checked against the shading that follows the previous attempt; one outside it gets a dashed ring. The strip under the lanes counts attempts over time, so clients retrying in lockstep show up as one tall bar.
 
-**Causes**: a fishbone for an incident.
+## Causes
+
+A fishbone for an incident.
 
 ```text
 == causes Why the receipt email went missing
@@ -68,7 +78,9 @@ effect: no receipt # 3% of orders
 ?addr: bad email address                     # ? or no prefix: still open
 ```
 
-**Board**: work items across stages.
+## Board
+
+Work items across stages.
 
 ```text
 == board Backfill, by shard
@@ -82,7 +94,9 @@ columns: queued | copying 3 | verifying | done   # a trailing number is the colu
 
 A column at its limit turns amber, and one over it turns coral. The readout counts the last column and the blocked cards.
 
-**Stock**: one quantity over time against thresholds, drawn as a line and as a tank.
+## Stock
+
+One quantity over time against thresholds, drawn as a line and as a tank.
 
 ```text
 == stock Email queue depth
@@ -95,7 +109,9 @@ meter: depth | 0 ok | 20 slow | 50 shedding | 80     # same as a graph meter: ti
 
 The first band is fine, the last is the worst, and any between is at risk. The cursor starts at the peak.
 
-**Waits**: a wait-for graph: who holds which lock, and who waits on it.
+## Waits
+
+A wait-for graph: who holds which lock, and who waits on it.
 
 ```text
 == waits Order sync deadlock

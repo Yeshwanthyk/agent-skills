@@ -28,7 +28,7 @@ Trivial actions stay out. The trail is append-only: when a decision changes, add
 
 ## Resume from it
 
-When a later run picks up from the trail, read [evidence-lifecycle](principles/evidence-lifecycle.md) and check its last rows against live state before building on them. When the reader is a new agent without the working context, also read [handoffs](principles/handoffs.md).
+Check the last rows against live state before building on them.
 
 ## Audit
 

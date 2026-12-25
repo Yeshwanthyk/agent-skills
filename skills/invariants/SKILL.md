@@ -22,13 +22,13 @@ A review ends with findings. A test design ends at step 2. Build and run harness
 
 1. Identify the authoritative state. Record the owner and lifetime of each value, including projections, history and runtime handles. Cite the writes or guards behind implicit modes and invalid combinations. For caches, multiple writers or cleanup, read [state ownership](../yesh-router/references/principles/state-ownership.md).
 2. For a visible flow, draw the intended experience from the contract before modeling the code. Save a [viz](../viz/SKILL.md) statechart (`view: states`) as `chart.viz`. Name one path per story in the user's words, from first action to visible outcome. The checker marks this same chart.
-3. Build a transition table with event and payload, actor, source mode, guard, next state, write and publication. Capture command intent and read freshness. For retries, restarts or external effects, map [recovery and idempotency](../yesh-router/references/principles/recovery-and-idempotency.md). For replay from a saved cursor, check [which stages must rerun](../yesh-router/references/principles/sequence-verifiable-units.md).
-4. Place each invariant at the boundary that enforces it. For implementation, [model the domain](../yesh-router/references/principles/model-the-domain.md) and check [types and constructors](../yesh-router/references/principles/type-system-discipline.md) when changing representations.
+3. Build a transition table with event and payload, actor, source mode, guard, next state, write and publication. Capture command intent and read freshness. For retries, restarts or external effects, map what happens after a crash halfway and a repeated delivery. For replay from a saved cursor, check which stages must rerun.
+4. Place each invariant at the boundary that enforces it. When changing representations, read [boundary discipline](../yesh-router/references/principles/boundary-discipline.md).
 5. Trace every story and relevant race, retry, stale read, replay and recovery. Flag paths missing from the chart. Give each transition a [proof strategy](../yesh-router/references/principles/prove-it-works.md) or name the unresolved question. For reachability, ambiguous ordering or exhaustive guarantees, follow [formal modeling](references/formal-modeling.md). For a reusable project verifier, use [formal-verification-skill](../formal-verification-skill/SKILL.md).
 
 ### 2. Claim and oracle
 
-Choose a runner from the matching reference only: [Go](references/go.md), [Python](references/python.md), [Rust](references/rust.md) or [TypeScript and Effect](references/typescript.md). Reuse the project's runner unless a required capability is missing.
+Choose a runner from the matching reference only: [Blood](references/blood.md), [Go](references/go.md), [Python](references/python.md), [Rust](references/rust.md) or [TypeScript and Effect](references/typescript.md). Reuse the project's runner unless a required capability is missing.
 
 For each claim that gets generated evidence, record in the existing plan or test description:
 
@@ -39,13 +39,13 @@ For each claim that gets generated evidence, record in the existing plan or test
 - **Controls**: clock, scheduler, external services, failure injection.
 - **Detectors** (Fuzz): crashes, unexpected exceptions, sanitizer findings, timeouts, invariant violations.
 
-Generated sequential operations establish sequence behavior only. A race claim needs controlled interleavings or other concurrency evidence.
+Generated sequential operations establish sequence behavior only. A race claim needs controlled interleavings: use the Races section of the language reference.
 
 **Done** when the oracle distinguishes a product failure from a generator or harness error. For design only, name the runner, generator and budget, then stop.
 
 ### 3. Build
 
-Check installed versions, toolchain and CLI help. Report setup failures separately. For assertions read [test-behavior](../yesh-router/references/principles/test-behavior.md). For parsing or rejection read [boundary-discipline](../yesh-router/references/principles/boundary-discipline.md).
+Check installed versions, toolchain and CLI help. Report setup failures separately.
 
 **Property:**
 

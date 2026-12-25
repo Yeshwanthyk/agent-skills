@@ -12,7 +12,7 @@ makes worse, and point at one real line.
 This is the shipped baseline. The reviewer's own rules live in
 `~/.config/meat-review/taste.md` and a repository's in `.meat-review/taste.md`;
 both are appended after this file and win where they disagree. They grow with
-`meat_review.py taste add --section <Section> --text "<rule>"`.
+`meat-review taste add --section <Section> --text "<rule>"`.
 
 ## Quality
 

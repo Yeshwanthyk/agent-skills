@@ -2,10 +2,6 @@
 
 Use when the user asks to pause.
 
-Reach a safe boundary without starting new work. Settle or cancel managed writers and confirm their state before describing the pause. Preserve existing edits and name any incomplete or broken portion.
+Start nothing new. Settle or cancel running writers and confirm their state. Keep existing edits and name anything incomplete or broken. A pause does not authorize a commit, push or PR.
 
-Read [handoffs](../references/principles/handoffs.md), then write a short resume note with the objective, current state, completed proof, outstanding work, owned paths, and first next action. Reuse an existing decision trail when it already supplies the record.
-
-A pause does not require a commit, push, or PR. Use an existing authorization only if that action is needed to preserve the requested work.
-
-Finish with the resume location and any unresolved worker or partial-state risk.
+Write a short resume note: objective, current state, decisions, completed proof, outstanding work, owned paths and the first next action. Reuse a decision trail when one exists. Reply with the note's location and any unresolved worker or partial state.

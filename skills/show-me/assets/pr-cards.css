@@ -1,4 +1,4 @@
-/* The one style for PR images: light, static, GitHub's light palette. pr_cards.py inlines this file; cards add no CSS of their own. */
+/* The one style for PR images: light, static, GitHub's light palette. pr-cards inlines this file; cards add no CSS of their own. */
 :root{--ink:#1f2328;--mute:#59636e;--line:#d1d9e0;--card:#fff;--sheet:#f6f8fa;--add:#dafbe1;--addi:#1a7f37;--rem:#ffebe9;--remi:#cf222e;--chg:#fff8c5;--chgi:#9a6700;--blue:#0969da;--str:#0a3069;--key:#0550ae}
 *{box-sizing:border-box}
 html,body{margin:0;background:var(--sheet);color-scheme:light}
@@ -34,7 +34,7 @@ html,body{margin:0;background:var(--sheet);color-scheme:light}
 .gap{height:14px}
 .t ul{margin:4px 0 0;padding-left:18px}
 
-/* JSON example, filled from a file by pr_cards.py */
+/* JSON example, filled from a file by pr-cards */
 pre{margin:0;padding:16px 20px;font:13.5px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre}
 .k{color:var(--key)}.s{color:var(--str)}.v{color:var(--blue)}
 .cap{font:13px system-ui,sans-serif;color:var(--mute);margin-top:8px}

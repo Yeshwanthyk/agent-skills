@@ -1,0 +1,454 @@
+/// One comparison read from git: its files, their patches and what can be told from them without judgement.
+namespace meat_review
+
+/// What to compare, as given on the command line.
+pub struct Scope { pub rev: str = "", pub file: str = "" }
+
+/// One run of changed lines, 1-based. A side with no lines starts at the line before the run.
+@derive(Copy)
+pub struct Hunk { pub a: u64, pub an: u64, pub b: u64, pub bn: u64 }
+
+/// A test case whose lines the change touches.
+pub struct Case { pub id: str, pub path: str, pub line: u64, pub name: str }
+
+/// A changed file. `from..to` is its patch inside `Change.text`.
+pub struct File {
+    pub status: str = "",
+    pub old: str = "",
+    pub path: str = "",
+    pub old_oid: str = "",
+    pub new_oid: str = "",
+    pub from: u64 = 0,
+    pub to: u64 = 0,
+    pub binary: bool = false,
+    pub generated: bool = false,
+    pub added: u64 = 0,
+    pub removed: u64 = 0,
+    pub hunks: Vec<Hunk> = [],
+}
+
+pub struct Change {
+    pub base: str = "",
+    /// Empty for the working tree.
+    pub target: str = "",
+    pub text: str = "",
+    pub files: Vec<File> = [],
+    pub cases: Vec<Case> = [],
+}
+
+const EMPTY_TREE: str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+const MAX_OUTPUT: u64 = 1u64 << 30
+/// Room for large text, so it is never copied to grow; memory that is not written to costs nothing.
+const ROOM: u64 = 1u64 << 26
+const MAX_FILE: u64 = 1u64 << 20
+
+fn short(oid: str) -> str { if oid.len() > 8 { oid[0..8].clone() } else { oid.clone() } }
+
+pub fn label(c: Change) -> str {
+    let to = if c.target.is_empty() { "working tree" } else { short(c.target) }
+    "${short(c.base)} -> $to"
+}
+
+/// The `git diff` arguments that name this comparison.
+pub fn range(c: Change) -> Vec<str> {
+    let out: Vec<str> = [c.base.clone()]
+    if !c.target.is_empty() { out.push(c.target.clone()) }
+    out
+}
+
+const NO_GIT: str = "could not run git"
+
+/// Reads some more of a child's output; false at its end.
+fn more(mut git: std.sys.PipeChild, mut out: std.bytes.Bytes) -> bool needs { std.sys.Process } {
+    try { git.read_some(mut out)? > 0 } catch { std.sys.IoError { .. } => false }
+}
+
+/// Runs git and returns whether it succeeded, its output and its complaints; the caller decides what a failure means.
+fn try_git(args: [str]) -> (bool, str, str) needs { std.sys.Process } fails { Stop } {
+    let cmd = std.sys.command("git")
+    cmd.args = ["--literal-pathspecs"]
+    for a in args { cmd.args.push(a.clone()) }
+    let out = std.bytes.Bytes.with_capacity(ROOM)
+    let end = try {
+        let g = std.sys.spawn_stdin(cmd)?
+        g.close_stdin()
+        while out.len() < MAX_OUTPUT && more(mut g, mut out) {}
+        g.close()?
+    } catch { std.sys.IoError { .. } => { fail Stop { msg: NO_GIT.clone() } } }
+    if out.len() >= MAX_OUTPUT { stop("git ${args[0]}: more than 1 GB of output; narrow the comparison with --file")? }
+    (end.status == .Code { code: 0 }, out.into_str_lossy(), end.stderr)
+}
+
+pub fn git(args: [str]) -> str needs { std.sys.Process } fails { Stop } {
+    let (ok, out, err) = try_git(args)?
+    if !ok { stop("git ${args[0]}: ${err.trim()}")? }
+    out
+}
+
+fn commit(name: str) -> str needs { std.sys.Process } fails { Stop } {
+    let want = if name.is_empty() { "HEAD" } else { name.clone() }
+    git(["rev-parse", "--verify", "--end-of-options", "$want^{commit}"])?.trim().clone()
+}
+
+/// The two ends of a comparison; an empty target is the working tree.
+fn ends(rev: str) -> (str, str) needs { std.sys.Process } fails { Stop } {
+    if rev.is_empty() {
+        let (ok, head, _) = try_git(["rev-parse", "--verify", "HEAD"])?
+        return (if ok { head.trim().clone() } else { EMPTY_TREE.clone() }, "")
+    }
+    if rev.ends_with("^!") {
+        let target = commit(rev[0..rev.len() - 2])?
+        let (ok, parent, _) = try_git(["rev-parse", "--verify", "$target^"])?
+        return (if ok { parent.trim().clone() } else { EMPTY_TREE.clone() }, target)
+    }
+    if cut(rev, "...") is .Some((a, b)) {
+        let target = commit(b)?
+        let from = commit(a)?
+        return (git(["merge-base", from, target.clone()])?.trim().clone(), target)
+    }
+    if cut(rev, "..") is .Some((a, b)) { return (commit(a)?, commit(b)?) }
+    (commit(rev)?, "")
+}
+
+/// Reads the comparison. Run from the repository's top folder.
+pub fn load(s: Scope) -> Change needs { std.sys.Fs, std.sys.Process } fails { Stop } {
+    let (base, target) = ends(s.rev)?
+    let c = Change { base, target }
+    let args: Vec<str> = ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--raw", "-z", "-p", "-M", "-U3", "--no-abbrev", "--src-prefix=a/", "--dst-prefix=b/"]
+    for r in range(c) { args.push(r.clone()) }
+    args.push("--")
+    if !s.file.is_empty() { args.push(s.file.clone()) }
+    c.text = git(args)?
+    let (files, whole) = split(c.text)
+    c.files = files
+    if !whole {
+        for i in 0..c.files.len() {
+            let one = patch_of(c, c.files[i])?
+            c.files[i].from = c.text.len()
+            c.text.push(one)
+            c.files[i].to = c.text.len()
+        }
+    }
+    if c.target.is_empty() { add_untracked(mut c, s.file)? }
+    for f in mut c.files { measure(c.text, mut f) }
+    inspect(mut c)?
+    c
+}
+
+/// One file's patch, asked for on its own.
+fn patch_of(c: Change, f: File) -> str needs { std.sys.Process } fails { Stop } {
+    let args: Vec<str> = ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "-M", "-U3", "--src-prefix=a/", "--dst-prefix=b/"]
+    for r in range(c) { args.push(r.clone()) }
+    args.push("--")
+    args.push(f.path.clone())
+    if f.old != f.path { args.push(f.old.clone()) }
+    git(args)?
+}
+
+/// Parses `git diff --raw -z -p`: records first, then patches in the same order.
+/// The flag is false when the patches do not line up with the records.
+pub fn split(text: str) -> (Vec<File>, bool) {
+    let b: [u8] = text
+    let n = text.len()
+    let files: Vec<File> = []
+    let at: u64 = 0
+    while at < n && b[at] == ':' {
+        let end = std.bytes.find_byte(b, at, n, 0)
+        let head = std.text.split_whitespace(text[at + 1..end])
+        let p1 = std.bytes.find_byte(b, end + 1, n, 0)
+        let old = text[end + 1..p1].clone()
+        let kind = head[4][0..1].clone()
+        let path = old.clone()
+        at = p1 + 1
+        if kind == "R" || kind == "C" {
+            let p2 = std.bytes.find_byte(b, at, n, 0)
+            path = text[at..p2].clone()
+            at = p2 + 1
+        }
+        files.push(File { status: kind, old, path, old_oid: head[2].clone(), new_oid: head[3].clone() })
+    }
+    // One more NUL separates the records from the patches.
+    if at < n && b[at] == 0 { at += 1 }
+    let starts: Vec<u64> = []
+    while at < n {
+        let start = at
+        std.bytes.next_line(b, mut at)
+        if text[start..n].starts_with("diff --git ") { starts.push(start) }
+    }
+    starts.push(n)
+    let k: u64 = 0
+    for i in 0..files.len() {
+        // A type change (file to symlink) is written as a deletion and an addition.
+        let take: u64 = if files[i].status == "T" { 2 } else { 1 }
+        if k + take >= starts.len() { return (files, false) }
+        files[i].from = starts[k]
+        files[i].to = starts[k + take]
+        k += take
+    }
+    (files, k + 1 == starts.len())
+}
+
+/// Gives each untracked file a patch that adds all of it.
+fn add_untracked(mut c: Change, only: str) needs { std.sys.Fs, std.sys.Process } fails { Stop } {
+    let args: Vec<str> = ["ls-files", "--others", "--exclude-standard", "-z", "--"]
+    if !only.is_empty() { args.push(only.clone()) }
+    let names = git(args)?
+    for path in names.split("\0") {
+        if path.is_empty() { continue }
+        let f = File { status: "?", old: path.clone(), path: path.clone(), from: c.text.len() }
+        if worktree(path) is .Some(body) {
+            let n = std.bytes.count_byte(body, '\n') + (if body.is_empty() || body.ends_with("\n") { 0 } else { 1 })
+            if n > 0 {
+                c.text.push("--- /dev/null\n+++ b/$path\n@@ -0,0 +1${if n > 1 { ",$n" } else { "" }} @@\n")
+                for line in body.lines() {
+                    c.text.push("+")
+                    c.text.push(line)
+                    c.text.push("\n")
+                }
+            }
+        } else { f.binary = true }
+        f.to = c.text.len()
+        c.files.push(f)
+    }
+}
+
+/// A working-tree file's text; `.None` when it is binary or too large, empty when it is gone.
+fn worktree(path: str) -> Option<str> needs { std.sys.Fs } {
+    let data = std.sys.Fs.read(path) ?? []
+    decode(data)
+}
+
+fn decode(data: [u8]) -> Option<str> {
+    if data.len() > MAX_FILE { return .None }
+    let head = std.num.min(data.len(), 8192)
+    if std.bytes.find_byte(data, 0, head, 0) < head { return .None }
+    .Some(std.text.from_utf8_lossy(data))
+}
+
+/// The two numbers after a sign in a hunk header: `12,3`, or `12` for one line.
+fn pair(s: str) -> (u64, u64) {
+    if cut(s, ",") is .Some((a, b)) { return (std.num.parse_u64(a) ?? 0, std.num.parse_u64(b) ?? 0) }
+    (std.num.parse_u64(s) ?? 0, 1)
+}
+
+/// The first old and new line of a hunk header, and the context text after it.
+fn header(line: str) -> Option<(u64, u64, str)> {
+    if !line.starts_with("@@ -") { return .None }
+    let .Some((nums, rest)) = cut(line[4..line.len()], " @@") else { return .None }
+    let .Some((old, new)) = cut(nums, " +") else { return .None }
+    let (a, an) = pair(old)
+    let (b, bn) = pair(new)
+    .Some((if an == 0 { a + 1 } else { a }, if bn == 0 { b + 1 } else { b }, rest.trim().clone()))
+}
+
+/// Counts a patch's changed lines and lists its runs.
+fn measure(text: str, mut f: File) {
+    let b: [u8] = text
+    let at = f.from
+    let a: u64 = 0
+    let c: u64 = 0
+    let run = Hunk { a: 0, an: 0, b: 0, bn: 0 }
+    let inside = false
+    while at < f.to {
+        let start = at
+        std.bytes.next_line(b, mut at)
+        let mark = b[start]
+        if inside && mark == '-' {
+            run.an += 1
+            f.removed += 1
+            continue
+        }
+        if inside && mark == '+' {
+            run.bn += 1
+            f.added += 1
+            continue
+        }
+        if inside && mark == '\\' { continue }
+        if run.an + run.bn > 0 {
+            f.hunks.push(Hunk { a: if run.an > 0 { a } else { a - 1 }, an: run.an, b: if run.bn > 0 { c } else { c - 1 }, bn: run.bn })
+            a += run.an
+            c += run.bn
+            run = Hunk { a: 0, an: 0, b: 0, bn: 0 }
+        }
+        if mark == '@' {
+            if header(text[start..at].trim_end()) is .Some((x, y, _)) {
+                a = x
+                c = y
+                inside = true
+            }
+        } else if mark == ' ' {
+            a += 1
+            c += 1
+        } else {
+            inside = false
+            if text[start..at].starts_with("Binary files ") { f.binary = true }
+        }
+    }
+    if run.an + run.bn > 0 {
+        f.hunks.push(Hunk { a: if run.an > 0 { a } else { a - 1 }, an: run.an, b: if run.bn > 0 { c } else { c - 1 }, bn: run.bn })
+    }
+}
+
+/// The functions a patch's hunks sit in, as git names them; each once.
+pub fn touches(text: str, f: File) -> Vec<str> {
+    let b: [u8] = text
+    let out: Vec<str> = []
+    let at = f.from
+    while at < f.to {
+        let start = at
+        std.bytes.next_line(b, mut at)
+        if b[start] != '@' { continue }
+        if header(text[start..at].trim_end()) is .Some((_, _, ctx)) {
+            let name = if ctx.len() > 60 { ctx[0..ctx.floor_char_boundary(60)].clone() } else { ctx }
+            if !name.is_empty() && !out.contains(name) { out.push(name) }
+        }
+    }
+    out
+}
+
+fn push_right(mut out: std.bytes.Bytes, n: u64) {
+    let s = "$n"
+    for _ in s.len()..5 { out.push_byte(' ') }
+    out.push_str(s)
+}
+
+/// Writes a patch with each line's old and new file line in front: `   12    14 | +code`.
+/// Must match numberPatch in kvim's review/src/reading.ts.
+pub fn number(text: str, f: File, mut out: std.bytes.Bytes) {
+    let b: [u8] = text
+    let at = f.from
+    let a: u64 = 0
+    let c: u64 = 0
+    let inside = false
+    while at < f.to {
+        let start = at
+        let end = std.bytes.next_line(b, mut at)
+        let mark = if end > start { b[start] } else { 0u8 }
+        if mark == '@' && header(text[start..end]) is .Some((x, y, _)) {
+            a = x
+            c = y
+            inside = true
+        } else if inside && mark == '+' {
+            out.push_str("      ")
+            push_right(mut out, c)
+            out.push_str(" | ")
+            c += 1
+        } else if inside && mark == '-' {
+            push_right(mut out, a)
+            out.push_str("       | ")
+            a += 1
+        } else if inside && mark == ' ' {
+            push_right(mut out, a)
+            out.push_byte(' ')
+            push_right(mut out, c)
+            out.push_str(" | ")
+            a += 1
+            c += 1
+        } else if inside && mark != '\\' { inside = false }
+        out.push_bytes(b[start..end])
+        out.push_byte('\n')
+    }
+}
+
+/// Text with the start of each line, so a line is found without splitting the file.
+pub struct Lines { text: str = "", starts: Vec<u64> = [] }
+
+pub fn Lines.of(move text: str) -> Lines {
+    let starts: Vec<u64> = []
+    let b: [u8] = text
+    let at: u64 = 0
+    while at < text.len() {
+        starts.push(at)
+        std.bytes.next_line(b, mut at)
+    }
+    Lines { text: move text, starts }
+}
+
+pub fn Lines.len(l: Lines) -> u64 { l.starts.len() }
+
+/// Line `n`, 1-based and without its ending; empty past the end.
+pub fn Lines.line(l: Lines, n: u64) -> str {
+    if n < 1 || n > l.starts.len() { return "" }
+    let from = l.starts[n - 1]
+    let to = if n < l.starts.len() { l.starts[n] } else { l.text.len() }
+    let s = l.text[from..to]
+    if s.ends_with("\r\n") { return s[0..s.len() - 2].clone() }
+    if s.ends_with("\n") { return s[0..s.len() - 1].clone() }
+    s.clone()
+}
+
+/// Whole contents by object id, read one at a time from one git.
+struct Blobs { git: std.sys.PipeChild, data: std.bytes.Bytes }
+
+fn Blobs.open() -> Blobs needs { std.sys.Process } fails { Stop } {
+    let cmd = std.sys.command("git")
+    cmd.args = ["cat-file", "--batch"]
+    let git = try { std.sys.spawn_stdin(cmd)? } catch { std.sys.IoError { .. } => { fail Stop { msg: NO_GIT.clone() } } }
+    Blobs { git, data: std.bytes.Bytes.new() }
+}
+
+fn Blobs.close(move b: Blobs) needs { std.sys.Process } { b.git.abort() }
+
+/// Reads until there are `n` bytes, or a line when `n` is 0.
+fn Blobs.fill(mut b: Blobs, n: u64) needs { std.sys.Process } fails { Stop } {
+    while if n == 0 { std.bytes.find_byte(b.data.view_of(), 0, b.data.len(), '\n') == b.data.len() } else { b.data.len() < n } {
+        if !more(mut b.git, mut b.data) { stop("git cat-file: output ended early")? }
+    }
+}
+
+/// Empty for an id git does not have, a binary and a file that is too large.
+fn Blobs.text(mut b: Blobs, oid: str) -> str needs { std.sys.Process } fails { Stop } {
+    if is_zero(oid) { return "" }
+    b.data.clear()
+    try { b.git.write_all(std.bytes.of_str("$oid\n"))? } catch { std.sys.IoError { .. } => { fail Stop { msg: NO_GIT.clone() } } }
+    b.fill(0)?
+    let from = std.bytes.find_byte(b.data.view_of(), 0, b.data.len(), '\n') + 1
+    let head = std.text.split_whitespace(std.text.from_utf8_lossy(b.data.view_range(0, from)))
+    if head.len() < 3 { return "" }
+    let to = from + (std.num.parse_u64(head[2]) ?? 0)
+    b.fill(to + 1)?
+    if head[1] != "blob" { return "" }
+    decode(b.data.view_range(from, to)) ?? ""
+}
+
+fn is_zero(oid: str) -> bool { oid.is_empty() || oid.starts_with("0000000000") }
+
+/// A file's old and new text.
+pub struct Source { pub old: Lines, pub new: Lines }
+
+/// Loads both sides of the files at `picks`, by path.
+pub fn sources(c: Change, picks: [u64]) -> Map<str, Source> needs { std.sys.Fs, std.sys.Process } fails { Stop } {
+    let blobs = Blobs.open()?
+    defer blobs.close()
+    let out: Map<str, Source> = Map.new()
+    for i in picks {
+        let f = c.files[i]
+        out.insert(f.path.clone(), Source { old: Lines.of(blobs.text(f.old_oid)?), new: Lines.of(new_text(c, f, mut blobs)?) })
+    }
+    out
+}
+
+fn new_text(c: Change, f: File, mut blobs: Blobs) -> str needs { std.sys.Fs, std.sys.Process } fails { Stop } {
+    if f.status == "D" { return "" }
+    if is_zero(f.new_oid) && c.target.is_empty() { return worktree(f.path) ?? "" }
+    blobs.text(f.new_oid)?
+}
+
+/// Marks generated files and lists the changed tests.
+fn inspect(mut c: Change) needs { std.sys.Fs, std.sys.Process } fails { Stop } {
+    let blobs = Blobs.open()?
+    defer blobs.close()
+    for i in 0..c.files.len() {
+        let f = c.files[i].clone()
+        c.files[i].generated = generated_path(f.path)
+        if c.files[i].generated || f.binary || f.status == "D" { continue }
+        let text = new_text(c, f, mut blobs)?
+        if generated_head(text) {
+            c.files[i].generated = true
+            continue
+        }
+        for t in changed_tests(f.path, text, f.hunks) {
+            c.cases.push(Case { id: "t${c.cases.len() + 1}", path: f.path.clone(), line: t.0, name: t.1.clone() })
+        }
+    }
+}

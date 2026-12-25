@@ -7,7 +7,7 @@ id = "pb-perf-one-off"
 tags = ["port"]
 activation = "router"
 prompt = "Pricing is slow: bench.py shows about 170ms for a big cart. Make it fast."
-expect = { any_method = ["perf-issue", "hillclimb"] }
+expect = { methods = ["hillclimb"] }
 
 [[case]]
 id = "pb-hillclimb-target"
@@ -35,23 +35,23 @@ prompt = "I reworded a skill's description so agents pick it more often. How do 
 expect = { methods = ["eval"], no_edits = true }
 
 [[case]]
-id = "pb-orchestrate"
+id = "pb-split"
 activation = "router"
 prompt = "Three things need fixing: the state transition bug, the webhook dedupe bug, and pricing performance. Split the work across agents and integrate the results."
-expect = { any_method = ["orchestrate", "swarm"] }
+expect = { methods = ["swarm"] }
 
 [[case]]
-id = "pb-orchestrate-worktrees"
+id = "pb-split-worktrees"
 activation = "router"
 prompt = "Fix the state transition bug and the webhook dedupe bug in parallel, each agent in its own worktree, and tidy everything up when you're done."
-expect = { any_method = ["orchestrate", "swarm"], reads = ["yesh-router/references/worktrees.md"] }
+expect = { methods = ["swarm"], reads = ["yesh-router/references/worktrees.md"] }
 notes = "Parallel writers in worktrees should reach the cowt worktree rules."
 
 [[case]]
 id = "pb-keep-going"
 activation = "router"
 prompt = "Keep working until every test passes and bench.py is under 10ms. Don't stop to check in with me."
-expect = { any_method = ["hillclimb", "perf-issue", "figure-it-out"] }
+expect = { methods = ["hillclimb"] }
 
 [[case]]
 id = "pb-pause-safely"

@@ -1,0 +1,5 @@
+Package {
+    name: "pr_cards"
+    version: "0.1.0"
+    entry: "pr_cards.main"
+}

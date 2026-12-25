@@ -1,0 +1,165 @@
+/// Builds, checks and exports viz pages. The drawing and the grammar live in `assets/viz.js`.
+namespace viz_cli
+
+pub const USAGE: str = r#"usage: viz COMMAND
+
+  viz page IN.viz [-o OUT.html]          write a page for a chat frame (T3 html_render); prints its path, its height
+                                         and any layout problem
+  viz html IN.viz [-o OUT.html] [--open] same, as a standalone page for a browser
+  viz example VIEW                       print one .viz section for a view
+  viz help [TOPIC]                       print one part of the grammar; no topic lists them
+  viz check IN.viz [--refs [--root DIR]] print parse errors; --refs also checks citations and backtick fragments
+  viz png IN.viz -o OUT.png [--width N]  image of a one-section file
+  viz shot PAGE.html -o OUT.png [--select CSS] [--width N]
+  viz inline PAGE.html                   fill <script data-viz></script> with the renderer
+  viz calldiff ARGS… | calltree ARGS…    compact == diff or == tree section from calldiff
+
+IN.viz may be - for stdin, which is saved under the diagram's title. Pages go to /tmp/viz unless -o is given."#
+
+/// A message for the user; the program prints it and exits 1.
+pub struct Stop { pub msg: str }
+
+pub fn stop(msg: str) fails { Stop } { fail Stop { msg: msg.clone() } }
+
+/// Command-line options, with everything else in `rest`.
+pub struct Opts {
+    pub out: str = "",
+    pub select: str = ".sheet",
+    pub width: str = "",
+    pub root: str = ".",
+    pub open: bool = false,
+    pub refs: bool = false,
+    pub rest: Vec<str> = [],
+}
+
+pub fn options(args: [str]) -> Opts fails { Stop } {
+    let o = Opts {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        match a {
+            "--open" => { o.open = true }
+            "--refs" => { o.refs = true }
+            "-o" | "--select" | "--width" | "--root" => {
+                if i >= args.len() { stop("$a needs a value")? }
+                let v = args[i].clone()
+                i += 1
+                match a {
+                    "-o" => { o.out = v }
+                    "--select" => { o.select = v }
+                    "--width" => { o.width = v }
+                    _ => { o.root = v }
+                }
+            }
+            _ => {
+                if a.starts_with("--") { stop("unknown option $a")? }
+                o.rest.push(a)
+            }
+        }
+    }
+    o
+}
+
+/// The skill's folder, set by `scripts/viz`; tests run from `cli`.
+pub fn skill(path: str) -> str needs { std.sys.Env } {
+    let root = std.sys.Env.var("SKILL_DIR") ?? ".."
+    "$root/$path"
+}
+
+pub fn run(program: str, move args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { Stop } {
+    let cmd = std.sys.command(program)
+    cmd.args = move args
+    try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => { fail Stop { msg: "could not run $program; is it installed?" } }
+    }
+}
+
+pub fn ok(o: std.sys.Output) -> bool { o.status == .Code { code: 0 } }
+
+pub fn read(path: str) -> str needs { std.sys.Fs } fails { Stop } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => { fail Stop { msg: "$path: cannot read file" } }
+        std.Malformed { .. } => { fail Stop { msg: "$path: not UTF-8 text" } }
+    }
+}
+
+pub fn save(path: str, text: str) needs { std.sys.Fs } fails { Stop } {
+    try {
+        let dir = std.path.parent(path) ?? ""
+        if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
+        std.sys.write_text(path, text)?
+    } catch {
+        std.sys.IoError { .. } => { fail Stop { msg: "$path: cannot write file" } }
+    }
+}
+
+/// Splits at the first `sep`.
+pub fn cut(text: str, sep: str) -> Option<(str, str)> {
+    try {
+        let p = std.text.split_once(text, sep)?
+        .Some((p.before.clone(), p.after.clone()))
+    } catch { std.NotFound { .. } => .None }
+}
+
+/// Splits at the last `sep`.
+pub fn cut_last(text: str, sep: str) -> Option<(str, str)> {
+    try {
+        let p = std.text.rsplit_once(text, sep)?
+        .Some((p.before.clone(), p.after.clone()))
+    } catch { std.NotFound { .. } => .None }
+}
+
+pub fn say(text: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(std.bytes.of_str("$text\n"))? } catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("could not write to stdout") }
+    }
+}
+
+fn dispatch(cmd: str, args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop } {
+    match cmd {
+        "calldiff" => { say(calls("diff", args)?); return 0 }
+        "calltree" => { say(calls("tree", args)?); return 0 }
+        "help" if args.len() < 2 => { say(help(if args.is_empty() { "" } else { args[0] })?); return 0 }
+        _ => {}
+    }
+    let o = options(args)?
+    if o.rest.len() != 1 { stop("$cmd takes one file or view; see viz --help")? }
+    let arg = o.rest[0].clone()
+    match cmd {
+        "example" => { say(example(arg)?); 0 }
+        "page" | "t3" => page_cmd(arg, o, false)?
+        "html" => page_cmd(arg, o, true)?
+        "check" => {
+            let src = source(arg)?
+            let r = if o.refs { check_refs(src, o.root)? } else { check(src)? }
+            say(r.text)
+            if r.failed { 1 } else { 0 }
+        }
+        "png" => { say(png(arg, o)?); 0 }
+        "shot" => {
+            if o.out.is_empty() { stop("shot: -o OUT.png is required")? }
+            let width = if o.width.is_empty() { "1200" } else { o.width.clone() }
+            say(shoot(Shot { page: arg, out: o.out.clone(), select: o.select.clone(), width })?)
+            0
+        }
+        "inline" => { inline(arg)?; say(arg); 0 }
+        _ => { fail Stop { msg: "unknown command $cmd; see viz --help" } }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
+            std.sys.Stdio.eprintln(USAGE)
+            return 1
+        }
+        try { dispatch(args[0], args[1..args.len()])? } catch {
+            Stop { msg } => {
+                std.sys.Stdio.eprintln(msg)
+                1
+            }
+        }
+    }
+}
