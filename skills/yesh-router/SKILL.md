@@ -29,7 +29,7 @@ Use one main method plus any needed for distinct subtasks. Respect *On request* 
 
 **Shape and plan**
 - unsettled design, ownership or data model → [architect](../architect/SKILL.md)
-- state, races, recovery, lock or pin versions, replay, TLA+, EveryState, Spock, property tests or fuzzing → [invariants](../invariants/SKILL.md)
+- state, races, recovery, lock or pin versions, replay, TLA+, EveryState, Spock, tla-ts, Harrow verify, property tests or fuzzing → [invariants](../invariants/SKILL.md)
 - *On request:* reframe into sourced expert terms → [reframe](../reframe/SKILL.md)
 - *On request:* sharpen the task, then execute → [sharpen](../sharpen/SKILL.md)
 - plan, breakdown or handoff for a settled approach → [plan](../plan/SKILL.md)

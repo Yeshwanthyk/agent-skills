@@ -11,7 +11,7 @@ These run on the production code itself, so no separate model can drift. They ch
 
 ## Kani
 
-Install with `cargo install --locked kani-verifier && cargo kani setup` (0.68.0, Sep 2026; Linux x86_64 and macOS, including Apple Silicon). Kani checks panics, overflow, and undefined behavior with no annotations, plus every `assert!` in the harness.
+Install with `cargo install --locked kani-verifier && cargo kani setup` (0.69.0, Dec 2026; Linux and macOS, x86_64 and ARM). Kani checks panics, overflow, and undefined behavior with no annotations, plus every `assert!` in the harness.
 
 - **Where it fits next to a model checker.** TLA+ checks the design's interleavings; Kani checks that the code's own transition function keeps the invariant. For a state machine in Rust, write a harness over `let s: State = kani::any(); let e: Event = kani::any(); kani::assume(invariant(&s));`, call `step(s, e)`, and assert the invariant on the result. That covers every state and event, so a pass makes the invariant inductive for that function.
 - **Concurrency is out of scope.** Kani compiles threads and async "as if it was sequential code" and does not check data races ([feature support](https://model-checking.github.io/kani/rust-feature-support.html)). Its paper lists "sequential execution (no threads or async)" among the assumptions of every result ([Delmas et al., *Kani: A Model Checker for Rust*, arXiv 2607.01504, Jul 2026](https://arxiv.org/abs/2607.01504)).

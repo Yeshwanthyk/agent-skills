@@ -69,7 +69,7 @@ Use `tools/session-pull/audit.sh --days N` to inspect recorded skill reads. Head
 | [`extract-taste`](./skills/extract-taste) | Turn any visual reference (site, image, video, or app) into a live code canvas of its palette, fonts, type scale, and key elements. |
 | [`formal-verification-skill`](./skills/formal-verification-skill) | Build or fix a project skill that checks every named obligation in a high-risk area, at creation and on each use. |
 | [`how`](./skills/how) | Explain how code works and why it was built that way, or teach it in plain layers. |
-| [`invariants`](./skills/invariants) | Check state transitions with TLA+ and EveryState or Spock, prove properties with Lean, or test contracts with generated inputs. |
+| [`invariants`](./skills/invariants) | Check state transitions with TLA+ and EveryState, Spock, tla-ts or Harrow, prove properties with Lean, or test contracts with generated inputs. |
 | [`meat-review`](./skills/meat-review) | Review a diff, branch, or PR as a walk: an interactive flow, then a few steps of the code that matters, sized to the change. |
 | [`notify`](./skills/notify) | Get a Mac alert (chime and dialog) when a check, deploy, or background job finishes. |
 | [`plan`](./skills/plan) | Turn a settled approach into ordered chunks with risks and proof. |
@@ -104,6 +104,7 @@ The skills' own tools are written in [Blood](https://github.com/anomalyco/blood)
 | [`calldiff`](https://github.com/tanishqkancharla/calldiff) (Node 22+) | `show-me`, `viz` |
 | [`git`](https://git-scm.com/) and [Rust/cargo](https://rustup.rs/), which build [everystate](https://github.com/mattzcarey/everystate) for [TLA+](https://lamport.azurewebsites.net/tla/tla.html) checks; no Java | `invariants`, `formal-verification-skill` |
 | [Spock](./skills/invariants/references/model-checkers.md#spock) for native models, with Z3 for inductive proofs | `invariants`, `formal-verification-skill` |
+| [tla-ts](https://tla-ts.com) (`npm i -g tla`) for TypeScript models, [Harrow](https://github.com/Yeshwanthyk/harrow) for Python models | `invariants`, `formal-verification-skill` |
 | [Lean 4](https://lean-lang.org/) | `invariants`, `formal-verification-skill` |
 | [Kani](https://model-checking.github.io/kani/), [Verus](https://github.com/verus-lang/verus), [CBMC](https://www.cprover.org/cbmc/), or [Dafny](https://dafny.org/) | `invariants`, `formal-verification-skill` |
 
