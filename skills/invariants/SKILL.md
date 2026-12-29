@@ -1,6 +1,7 @@
 ---
 name: invariants
 description: "Model races and recovery with TLA+ (EveryState), Spock, tla-ts or Harrow, prove properties, generate contract tests, or fuzz untrusted inputs."
+disable-model-invocation: true
 ---
 
 # Invariants
@@ -20,11 +21,11 @@ A review ends with findings. A test design ends at step 2. Build and run harness
 
 ### 1. Model
 
-1. Identify the authoritative state. Record the owner and lifetime of each value, including projections, history and runtime handles. Cite the writes or guards behind implicit modes and invalid combinations. For caches, multiple writers or cleanup, read [state ownership](../yesh-router/references/principles/state-ownership.md).
+1. Identify the authoritative state. Record the owner and lifetime of each value, including projections, history and runtime handles. Cite the writes or guards behind implicit modes and invalid combinations. For caches, multiple writers or cleanup, read [state ownership](references/state-ownership.md).
 2. For a visible flow, draw the intended experience from the contract before modeling the code. Save a [viz](../viz/SKILL.md) statechart (`view: states`) as `chart.viz`. Name one path per story in the user's words, from first action to visible outcome. The checker marks this same chart.
 3. Build a transition table with event and payload, actor, source mode, guard, next state, write and publication. Capture command intent and read freshness. For retries, restarts or external effects, map what happens after a crash halfway and a repeated delivery. For replay from a saved cursor, check which stages must rerun.
-4. Place each invariant at the boundary that enforces it. When changing representations, read [boundary discipline](../yesh-router/references/principles/boundary-discipline.md).
-5. Trace every story and relevant race, retry, stale read, replay and recovery. Flag paths missing from the chart. Give each transition a [proof strategy](../yesh-router/references/principles/prove-it-works.md) or name the unresolved question. For reachability, ambiguous ordering or exhaustive guarantees, follow [formal modeling](references/formal-modeling.md). For a reusable project verifier, use [formal-verification-skill](../formal-verification-skill/SKILL.md).
+4. Place each invariant at the boundary that enforces it. When changing representations, read [boundary discipline](references/boundary-discipline.md).
+5. Trace every story and relevant race, retry, stale read, replay and recovery. Flag paths missing from the chart. Give each transition a [proof strategy](references/prove-it-works.md) or name the unresolved question. For reachability, ambiguous ordering or exhaustive guarantees, follow [formal modeling](references/formal-modeling.md). For a reusable project verifier, use [formal verifier](references/formal-verifier.md).
 
 ### 2. Claim and oracle
 

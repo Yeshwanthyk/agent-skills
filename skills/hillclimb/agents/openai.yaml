@@ -1,0 +1,6 @@
+interface:
+  display_name: "Hillclimb"
+  short_description: "Improve a measured number, one kept or reverted change at a time"
+  default_prompt: "Use $hillclimb to make this faster."
+policy:
+  allow_implicit_invocation: false

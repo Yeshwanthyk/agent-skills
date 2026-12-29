@@ -123,7 +123,7 @@ Follow the template's shape and order: Why, Reviewers, Risk, What changes, a sub
 
 Reviewers takes at most four bullets, one point per bullet: where to start reading, how a migration runs, an assumption the change depends on, a gap left on purpose. Write `None.` when there is nothing to flag.
 
-Risk holds two lists. **Door** says whether a revert undoes the merge. A two-way door is undone by a revert. A one-way door is not, so list each irreversible operation as its own bullet, such as a dropped constraint, a dropped table, deleted or rewritten data, a published API, or a sent message. **Blast radius** names what breaks if the change is wrong, one item per bullet: the app that changes, each cross-app import by symbol, and who reads the changed tables or endpoints. Use [blast-radius](../../blast-radius/SKILL.md) when the diff does not answer it.
+Risk holds two lists. **Door** says whether a revert undoes the merge. A two-way door is undone by a revert. A one-way door is not, so list each irreversible operation as its own bullet, such as a dropped constraint, a dropped table, deleted or rewritten data, a published API, or a sent message. **Blast radius** names what breaks if the change is wrong, one item per bullet: the app that changes, each cross-app import by symbol, and who reads the changed tables or endpoints. When the diff does not answer it, search for readers of each changed symbol, table, endpoint and config key.
 
 Checks lists only commands that ran, exactly as run, with their results, then what is not verified yet. Where a change has observable behavior, show the same check on the base and on this branch. Images and trees explain the change. They are not evidence that it works.
 

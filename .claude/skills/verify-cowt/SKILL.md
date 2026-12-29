@@ -1,11 +1,11 @@
 ---
 name: verify-cowt
-description: Verify the cowt CLI (skills/yesh-router/bin/cowt), the copy-on-write git worktree tool, by driving it in isolated scratch repos and scoring each behavior PASS/FAIL. Use after editing cowt, before committing a cowt change, and as the score for planning or hillclimbing new cowt features.
+description: Verify the cowt CLI (skills/cowt/bin/cowt), the copy-on-write git worktree tool, by driving it in isolated scratch repos and scoring each behavior PASS/FAIL. Use after editing cowt, before committing a cowt change, and as the score for planning or hillclimbing new cowt features.
 ---
 
 # Verify cowt
 
-The surface is the `cowt` CLI and the `post-checkout` trigger it installs, so any tool's `git worktree add` (T3 Code, Claude Code, an agent) gets seeded. The launcher is `skills/yesh-router/bin/cowt`, its Blood source is `skills/yesh-router/cowt/`, and its docs are `skills/yesh-router/references/cowt.md`.
+The surface is the `cowt` CLI and the `post-checkout` trigger it installs, so any tool's `git worktree add` (T3 Code, Claude Code, an agent) gets seeded. The launcher is `skills/cowt/bin/cowt`, its Blood source is `skills/cowt/cowt/`, and its docs are `skills/cowt/SKILL.md`.
 
 ## Launch
 

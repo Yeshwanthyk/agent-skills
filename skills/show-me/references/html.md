@@ -9,6 +9,6 @@ Draw any flow, sequence, state machine, or tree on the page with [viz](../../viz
 - Use representative data.
 - Support desktop and mobile when the product does.
 - Keep the file focused on the current question.
-- Publish it through the host's inline HTML tool when one exists: preview, then render, following the tool's own layout notes. Otherwise show it the host's way ([Pi](../../yesh-router/references/hosts/pi.md)), or return the path and state that it was not displayed.
+- Publish it through the host's inline HTML tool when one exists: preview, then render, following the tool's own layout notes. In Pi, open it with the glimpse skill when installed. Otherwise return the path and state that it was not displayed.
 
 The artifact is complete when it opens without external setup and the visual answers the named question.

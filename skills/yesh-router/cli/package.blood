@@ -1,5 +1,0 @@
-Package {
-    name: "powerball_cli"
-    version: "0.1.0"
-    entry: "powerball_cli.main"
-}

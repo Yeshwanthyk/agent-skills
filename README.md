@@ -1,123 +1,41 @@
 # Agent skills
 
-Skills for Claude Code, Codex, pi, and other agents that read `SKILL.md` folders. Each skill works on its own. [`yesh-router`](./skills/yesh-router/SKILL.md) picks a skill for each task and applies the engineering principles in [`references/principles`](./skills/yesh-router/references/principles).
-
-## Turn on powerball mode
-
-Powerball mode sends `yesh-router` to the agent on every turn, so each task starts with a method. Set it up for each host.
-
-### Claude Code
-
-1. Build the output style from the installed router:
-
-   ```sh
-   scripts/skills mode   # writes ~/.claude/output-styles/powerball.md
-   ```
-
-   It also installs the per-turn reminder: a `UserPromptSubmit` hook in `~/.claude/settings.json` that runs [`powerball turn`](skills/yesh-router/scripts/powerball) and adds one line asking the agent to re-match each new ask. Pass `--no-hook` to skip it. T3 Code runs the same `claude` binary, so it gets the hook too.
-
-   When your login shell is not bash, it also sets `CLAUDE_CODE_SHELL` to a bash 4+ (`brew install bash` on macOS). Agents write bash; under an interactive zsh their commands fail on unmatched globs (a `?` in a URL), `echo ====`, unsplit `$VAR`, and `.zshrc` aliases like `ls=eza`. That was about 5% of Bash calls before the change. An existing `CLAUDE_CODE_SHELL` is left alone, and `--no-shell` skips this. It also warns when `timeout` is missing (`brew install coreutils`).
-
-   It also sets `"attribution": {"commit": "", "pr": ""}`, so agent commits carry no `Co-Authored-By` trailer and PR bodies no "Generated with" line. `--no-attribution` skips this.
-
-2. Link the worker subagent, so delegated steps start with the router loaded:
-
-   ```sh
-   ln -sfn "$PWD/config/agents/powerball-worker.md" ~/.claude/agents/powerball-worker.md
-   ```
-
-3. Add `"outputStyle": "powerball"` to `~/.claude/settings.json`, then restart Claude Code.
-
-The status line segment in [`config/statusline`](./config/statusline) is optional. It shows which skills a session read.
-
-### pi
-
-Install the [pi-powerball](https://github.com/Yeshwanthyk/pi-powerball) extension (private repo), then restart pi:
-
-```sh
-pi install git:github.com/Yeshwanthyk/pi-powerball
-```
-
-It reads the router from `~/.pi/agent/skills/yesh-router/SKILL.md` and is on in every new session. Toggle it with `/powerball on` or `/powerball off`. To confirm it found the router, run `pi -p "/powerball status"`.
-
-### Raiden
-
-Sync `Yeshwanthyk/agent-skills` from `main`, folder `skills/`. In owner instructions use
-`For nontrivial work call skill("yesh-router") first. Load each linked sibling by name before reading its files.`
-Raiden lists descriptions and copies each requested folder separately. Loading the router brings its playbooks and principles. Loading `viz` brings the renderer.
-
-### Per-turn reminder by host
-
-| Host | Reminder |
-| --- | --- |
-| Claude Code, T3 Code | On, installed by `scripts/skills mode` |
-| pi | The extension supplies the router |
-| Codex | Not set up; check for a per-prompt hook first |
-
-Use `tools/session-pull/audit.sh --days N` to inspect recorded skill reads. Header counts describe older sessions.
-
-## Skills
+Eight skills for Claude Code, Codex, pi, and other agents that read `SKILL.md` folders. All are manual: an agent works without them until you name one. Nothing routes to them or chains them.
 
 | Skill | Use it to |
 | --- | --- |
-| [`agent-inbox`](./skills/agent-inbox) | Track work projects in an Obsidian vault when asked: capture, log a session, catch up, triage. |
-| [`architect`](./skills/architect) | Pick a target architecture from the real contracts, call paths, and state ownership. |
-| [`benchmark-checklist`](./skills/benchmark-checklist) | Check a performance number before you report it or act on it. |
-| [`blast-radius`](./skills/blast-radius) | Find what a change could break beyond what grep shows. |
-| [`correct`](./skills/correct) | Stop a mistake agents keep repeating in a repo, with types, checks, or tests. |
-| [`diagnose`](./skills/diagnose) | Reproduce a bug, find the cause, and prove the smallest fix. |
-| [`extract-taste`](./skills/extract-taste) | Turn any visual reference (site, image, video, or app) into a live code canvas of its palette, fonts, type scale, and key elements. |
-| [`formal-verification-skill`](./skills/formal-verification-skill) | Build or fix a project skill that checks every named obligation in a high-risk area, at creation and on each use. |
-| [`how`](./skills/how) | Explain how code works and why it was built that way, or teach it in plain layers. |
-| [`invariants`](./skills/invariants) | Check state transitions with TLA+ and EveryState, Spock, tla-ts or Harrow, prove properties with Lean, or test contracts with generated inputs. |
-| [`meat-review`](./skills/meat-review) | Review a diff, branch, or PR as a walk: an interactive flow, then a few steps of the code that matters, sized to the change. |
-| [`notify`](./skills/notify) | Get a Mac alert (chime and dialog) when a check, deploy, or background job finishes. |
-| [`plan`](./skills/plan) | Turn a settled approach into ordered chunks with risks and proof. |
+| [`invariants`](./skills/invariants) | Check state transitions with TLA+ and EveryState, Spock, tla-ts or Harrow, prove properties with Lean, test contracts with generated inputs, or build a rerunnable formal check for a project. |
+| [`hillclimb`](./skills/hillclimb) | Make something measurably faster or better. Includes the checklist for vetting a performance number. |
+| [`pause-safely`](./skills/pause-safely) | Stop cleanly with a resume note, or pick up from one. |
+| [`viz`](./skills/viz) | Render a flow, statechart, call tree, diff or chart from a few lines of text. |
 | [`recap`](./skills/recap) | Catch up on a chat: what's done, what's left, and what needs your call. |
-| [`reflect`](./skills/reflect) | Pull reusable lessons out of a session. |
-| [`reframe`](./skills/reframe) | Name what you're building with verified examples from related fields and rewrite the request. |
-| [`research`](./skills/research) | Check external claims against primary sources and document the findings. |
-| [`rex`](./skills/rex) | Drive Rex sessions, tabs, and panes. A stub that loads the guide from the installed `rex` CLI. |
-| [`sharpen`](./skills/sharpen) | Tighten a task before starting it, then do it. |
 | [`show-me`](./skills/show-me) | Explain a topic with diagrams and focused HTML. Also writes visual PR descriptions. |
-| [`stopmotion`](./skills/stopmotion) | Freeze and restore a Linux guest, fork a repro, compare files or hand off an encrypted snapshot. |
-| [`structure-review`](./skills/structure-review) | Audit code structure and propose fixes backed by evidence. |
-| [`swarm`](./skills/swarm) | Run parallel agents for coverage, a solution race, or a best-of pick. |
-| [`untangle`](./skills/untangle) | Refactor an area so what changes together sits together, and special cases fold into the design. |
-| [`unslop`](./skills/unslop) | Clean up prose, docs, PR bodies, and commits. |
-| [`verification-skill`](./skills/verification-skill) | Build or fix a project skill that drives one real app surface. |
-| [`viz`](./skills/viz) | Render a flow, DAG, call tree, or call diff from a few lines of text. |
-| [`writing-for-agents`](./skills/writing-for-agents) | Write or review docs agents read: skills, `AGENTS.md`, `CLAUDE.md`. |
-| [`yesh-router`](./skills/yesh-router) | Pick the method for each task and apply the principles. |
+| [`meat-review`](./skills/meat-review) | Review a diff, branch, or PR as a walk through the code that matters. |
+| [`cowt`](./skills/cowt) | Set up copy-on-write git worktrees. Also delivers the `cowt` command. |
 
-Name a skill to run it: `/how` in Claude Code, `/skill:how` in pi, or "use how" in prose. Skills marked `disable-model-invocation: true` stay out of the agent's skill list, so reach them by name or through the router.
+Name a skill to run it: `/viz` in Claude Code, `/skill:viz` in pi, `$viz` in Codex, or "use viz" in prose. Prose works because [`config/AGENTS.md`](./config/AGENTS.md), the host instructions, tells agents where to find a skill you name.
 
 ## Tools
 
-The skills' own tools are written in [Blood](https://github.com/anomalyco/blood) and compile on first use, so install it. The rest are optional; a few skills call them when they are installed.
+The skills' own tools are written in [Blood](https://github.com/anomalyco/blood) and compile on first use, so install it. The rest are optional.
 
 | Tool | Used by |
 | --- | --- |
-| Node.js and Chrome, to check and measure pages | [`viz`](./skills/viz) |
-| Stopmotion CLI and Node.js 24.20+ | [`stopmotion`](./skills/stopmotion) |
-| [`gh`](https://cli.github.com/) | `show-me` PR workflow |
+| Node.js and Chrome, to check and measure pages | `viz` |
+| [`gh`](https://cli.github.com/) | `show-me` PR workflow, `recap` |
 | [`calldiff`](https://github.com/tanishqkancharla/calldiff) (Node 22+) | `show-me`, `viz` |
-| [`git`](https://git-scm.com/) and [Rust/cargo](https://rustup.rs/), which build [everystate](https://github.com/mattzcarey/everystate) for [TLA+](https://lamport.azurewebsites.net/tla/tla.html) checks; no Java | `invariants`, `formal-verification-skill` |
-| [Spock](./skills/invariants/references/model-checkers.md#spock) for native models, with Z3 for inductive proofs | `invariants`, `formal-verification-skill` |
-| [tla-ts](https://tla-ts.com) (`npm i -g tla`) for TypeScript models, [Harrow](https://github.com/Yeshwanthyk/harrow) for Python models | `invariants`, `formal-verification-skill` |
-| [Lean 4](https://lean-lang.org/) | `invariants`, `formal-verification-skill` |
-| [Kani](https://model-checking.github.io/kani/), [Verus](https://github.com/verus-lang/verus), [CBMC](https://www.cprover.org/cbmc/), or [Dafny](https://dafny.org/) | `invariants`, `formal-verification-skill` |
+| [`git`](https://git-scm.com/) and [Rust/cargo](https://rustup.rs/), which build [everystate](https://github.com/mattzcarey/everystate) for [TLA+](https://lamport.azurewebsites.net/tla/tla.html) checks; no Java | `invariants` |
+| [Spock](./skills/invariants/references/model-checkers.md#spock) for native models, with Z3 for inductive proofs | `invariants` |
+| [tla-ts](https://tla-ts.com) (`npm i -g tla`) for TypeScript models, [Harrow](https://github.com/Yeshwanthyk/harrow) for Python models | `invariants` |
+| [Lean 4](https://lean-lang.org/), [Kani](https://model-checking.github.io/kani/), [Verus](https://github.com/verus-lang/verus), [CBMC](https://www.cprover.org/cbmc/), or [Dafny](https://dafny.org/) | `invariants` |
 
 ## Changing a skill
 
-1. Edit the skill, then run `scripts/skills check` to check links and router coverage.
-2. Run `node tools/skill-map/build.mjs` to rebuild the skill map.
-3. When you retire a skill, playbook, or principle, add it to `scripts/retired-names.json`.
-4. After publishing, run `gitgud update --global`. For a new skill, check `gitgud status --global` and enable it if needed (e.g. `gitgud enable reframe --global`). Run `gitgud apply --global` and verify with `gitgud sync --global --dry-run`. Sync alone links the existing registry. Raiden syncs independently.
-5. If you changed `yesh-router`, run `scripts/skills mode` and restart Claude Code. pi picks up the change on its own.
+1. Edit the skill, then run `scripts/skills check`. It checks local links, names, and that the skill is manual-only in both formats: `disable-model-invocation: true` in `SKILL.md` for Claude Code and pi, `allow_implicit_invocation: false` in `agents/openai.yaml` for Codex.
+2. After merging, run these from outside the repo: `gitgud update --global`, then `gitgud apply --global`, then `gitgud sync --global --dry-run` to verify. Enable a new skill first with `gitgud enable <name> --global`.
 
-[`config/AGENTS.md`](./config/AGENTS.md) is the host instructions template. `tools/session-pull/audit.sh` reports how recent Claude Code and pi sessions used powerball.
+[`config/routing.md`](./config/routing.md) says which model to use for delegated work. [`config/locations.md`](./config/locations.md) says where things live on a machine.
 
 ## Credits
 
-`research` and `writing-for-agents` are adapted from [mattpocock/skills](https://github.com/mattpocock/skills) (MIT). The `show-me` PR sections draw on its `pr` skill and on Dex Horthy's [humanlayer/skills](https://github.com/humanlayer/skills). The router, its playbooks and `reframe` draw on the [Cursor pstack plugin](https://github.com/cursor/plugins/tree/main/pstack) (MIT), `formal-verification-skill` on its `create-formal-verification-skill` (0.15.27) and `maintain-formal-verification-skill` (0.15.36), and `tla-chart`'s rule loop and state-graph check on its `statechart` (0.15.36). The staged-delivery rules in [prove-it-works](skills/yesh-router/references/principles/prove-it-works.md) draw on [Vuk97/forward-implementation-first](https://github.com/Vuk97/forward-implementation-first). `extract-taste` is from [ibelick/skills](https://github.com/ibelick/skills/tree/main/skills/extract-taste).
+The `show-me` PR sections draw on the `pr` skill in [mattpocock/skills](https://github.com/mattpocock/skills) (MIT) and on Dex Horthy's [humanlayer/skills](https://github.com/humanlayer/skills). `hillclimb` and `pause-safely` draw on the [Cursor pstack plugin](https://github.com/cursor/plugins/tree/main/pstack) (MIT), the [formal verifier](skills/invariants/references/formal-verifier.md) on its `create-formal-verification-skill` (0.15.27) and `maintain-formal-verification-skill` (0.15.36), and `tla-chart`'s rule loop and state-graph check on its `statechart` (0.15.36). The staged-delivery rules in [prove-it-works](skills/invariants/references/prove-it-works.md) draw on [Vuk97/forward-implementation-first](https://github.com/Vuk97/forward-implementation-first).

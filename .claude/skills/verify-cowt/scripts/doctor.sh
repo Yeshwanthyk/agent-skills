@@ -3,7 +3,7 @@
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../../../.." && pwd)
-bin="$repo/skills/yesh-router/bin/cowt"
+bin="$repo/skills/cowt/bin/cowt"
 [ "${1:-}" = --bin ] && bin=$2
 fail=0
 check() { if sh -c "$2" >/dev/null 2>&1; then echo "ok   $1"; else echo "FAIL $1"; fail=1; fi; }
@@ -19,7 +19,7 @@ inst=$(readlink "$HOME/.local/bin/cowt" 2>/dev/null || true)
 # Live repos should run the gitgud-installed copy, never a working checkout that is mid-edit.
 if [ ! -e "$HOME/.local/bin/cowt" ]; then echo "warn installed: ~/.local/bin/cowt missing; real repos' triggers will not fire"
 elif [ -z "$inst" ]; then echo "warn installed: ~/.local/bin/cowt is a plain copy; link it to the gitgud install so updates reach it"
-else case $inst in */.gitgud/skills/yesh-router/bin/cowt) echo "ok   installed: ~/.local/bin/cowt -> the gitgud install" ;;
+else case $inst in */.gitgud/skills/cowt/bin/cowt) echo "ok   installed: ~/.local/bin/cowt -> the gitgud install" ;;
   *) echo "warn installed: ~/.local/bin/cowt -> $inst, not the gitgud install; real-repo triggers run that copy" ;; esac; fi
 free=$(df -k "${TMPDIR:-/tmp}" | awk 'NR==2{print int($4/1048576)}')
 if [ "$free" -ge 5 ]; then echo "ok   free disk: ${free} GB"; else echo "FAIL free disk: ${free} GB (< 5 GB)"; fail=1; fi
