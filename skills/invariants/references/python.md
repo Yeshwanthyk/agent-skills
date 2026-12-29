@@ -33,12 +33,12 @@ def invariant_one_credit():
     return credits <= 1
 ```
 
-1. Confirm `harrow verify --help` works. Older releases, including 0.4.2, lack the command: build it from the Harrow repo with `cargo build --locked -p harrow-cli`.
+1. Confirm `harrow verify --help` works. The PyPI release lacks the command, and some 0.4.2 builds do too. Install from main with `uv tool install --force git+https://github.com/Yeshwanthyk/harrow@main`.
 2. Name the file `*.tla.py` to import local production functions, so the check covers the real code.
 3. Run `harrow verify MODEL --frame` and confirm the state, actions and parameter values are the ones you meant.
 4. Run `harrow verify MODEL --format text`. Exit 0 means every reachable state passed, 1 is a violation with its trace, and 2 means unfinished.
 
-Annotate every action parameter or give its values in the TOML companion. Use the companion for deadlock, fairness and progress rules. `--export-tla DIR` hands the model to [EveryState](model-checkers.md). Harrow's `docs/verify.md` lists the supported Python.
+Annotate every action parameter or give its values in the TOML companion. Use the companion for deadlock, fairness and progress rules. Add `--everystate PATH` or `--spock PATH` to require the same verdict from a second checker; take the paths from `tla-chart engine --all`. `--export-tla DIR` hands the model to [EveryState](model-checkers.md). Harrow's `docs/verify.md` lists the supported Python.
 
 ## Fuzz: Atheris
 

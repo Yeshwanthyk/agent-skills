@@ -1,6 +1,6 @@
 ---
 name: invariants
-description: "Model races and recovery with TLA+ (EveryState) or Spock, prove properties, generate contract tests, or fuzz untrusted inputs."
+description: "Model races and recovery with TLA+ (EveryState), Spock, tla-ts or Harrow, prove properties, generate contract tests, or fuzz untrusted inputs."
 ---
 
 # Invariants

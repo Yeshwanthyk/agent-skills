@@ -46,6 +46,38 @@ For Effect, inspect the lockfile and the matching `@effect/vitest` API before wr
 
 Sources: [Hegel](https://github.com/hegeldev/hegel), [fast-check](https://fast-check.dev/), [configuration](https://fast-check.dev/docs/configuration/), [Effect v3](https://effect.website/docs/v3/schema/arbitrary), [Effect v4](https://effect.website/docs/v4/schema/arbitrary).
 
+## State and races: `tla`
+
+[tla-ts](https://tla-ts.com) model-checks TypeScript itself: top-level `let`s are the state, exported functions are the actions and exported functions returning a boolean are the rules. The npm package and command are both `tla`.
+
+```ts
+// credit.tla.ts
+let used = false;
+let credits = 0;
+const reading = [false, false];
+
+export const press = (t: 0 | 1) => {
+  if (!used && !reading[t]) reading[t] = true;
+};
+
+export const answer = (t: 0 | 1) => {
+  if (!reading[t]) return;
+  reading[t] = false;
+  used = true;
+  credits += 1;
+};
+
+export const oneCredit = () => credits <= 1;
+```
+
+1. Read the matching page from the [docs index](https://tla-ts.com/llms.txt) before writing a model. It is pre-1.0 and its rules change between versions, so pin the version in a project.
+2. Import the production functions into `NAME.tla.ts` and keep the state in the model file, so traces name each variable.
+3. Split an `async` function into one action per part between its `await`s. A whole one runs as a single step and hides the race. To check whole async functions, pass a directory and stand in for I/O with `request` from `tla-ts:io`.
+4. Run `tla NAME.tla.ts -frame` and confirm the actions, parameter values and rules. `number` means -3 to 3. Write boundary values as literal unions.
+5. Read the lines above the search. Exit 0 also covers a file with no rules, or one where some exports were skipped. 12 is a broken rule with its trace, 14 a thrown error, and 75 means part or all of the file went unchecked.
+
+`tla NAME.tla.ts --trace run.ndjson` checks states recorded from the real code against the model: 15 names the first step that does not fit. Keep `.tla` specs on [the runner](model-checkers.md), which checks rule coverage and marks the chart.
+
 ## Races: fast-check's scheduler
 
 Wrap each async dependency so fast-check decides the order in which calls resolve:

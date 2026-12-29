@@ -5,16 +5,16 @@ const ES_REPO: str = "https://github.com/mattzcarey/everystate"
 const ES_COMMIT: str = "2ac4793c49a5c90adf77b3951b0ef61733040488"
 const ES_VERSION: str = "0.4.14"
 pub const ENGINE: str = "everystate 0.4.14 (2ac4793)"
-pub const SPOCK_ENGINE: str = "spock 0.20.0"
-const SPOCK_RELEASE: str = "https://github.com/leostera/spock/releases/download/v0.20.0"
+pub const SPOCK_ENGINE: str = "spock 0.21.0"
+const SPOCK_RELEASE: str = "https://github.com/leostera/spock/releases/download/v0.21.0"
 
 /// `uname -sm`, the release archive, its SHA-256.
 const SPOCK_ASSETS: [[str; 3]; 5] = [
-    ["Darwin arm64", "spock-aarch64-apple-darwin.tar.gz", "3de22befdc92687bcd90a7bc61b884babae7e89f07fba2b0e5b7a50f7125d84b"],
-    ["Darwin x86_64", "spock-x86_64-apple-darwin.tar.gz", "3a9839ef5301e7b1cee0e3086492eef687cde2a7380cf34c754323db06cae3bd"],
-    ["Linux aarch64", "spock-aarch64-unknown-linux-musl.tar.gz", "910fc671e42103ea1623d83df58a1ee0df08b1677aef2236a6e3f6d60daf9fc0"],
-    ["Linux arm64", "spock-aarch64-unknown-linux-musl.tar.gz", "910fc671e42103ea1623d83df58a1ee0df08b1677aef2236a6e3f6d60daf9fc0"],
-    ["Linux x86_64", "spock-x86_64-unknown-linux-musl.tar.gz", "1a340d6e62b2861c67018a0dba00c7e1afe1aaca6a65d5e81927e3b14e1d0151"],
+    ["Darwin arm64", "spock-aarch64-apple-darwin.tar.gz", "7e681abe6ace4219b645717b4a99a971605283668b990ee5cb0e4eec1791a8cf"],
+    ["Darwin x86_64", "spock-x86_64-apple-darwin.tar.gz", "4d3fe5e9eec839285c0c57e610c1bb0efb0e5dd973f69eb8d973327c8040d6fa"],
+    ["Linux aarch64", "spock-aarch64-unknown-linux-musl.tar.gz", "9f6770ac8f2036f5dc2661367d3854e2817a52d3cd92fa06dc5b78f63682258b"],
+    ["Linux arm64", "spock-aarch64-unknown-linux-musl.tar.gz", "9f6770ac8f2036f5dc2661367d3854e2817a52d3cd92fa06dc5b78f63682258b"],
+    ["Linux x86_64", "spock-x86_64-unknown-linux-musl.tar.gz", "735e19ce51277a69734e5b82c624c7e7667764cb0902d307bb719e52c4b69516"],
 ]
 
 fn setup_needed(what: str, fix: str) fails { Stop } {
@@ -112,7 +112,7 @@ pub fn spock() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.
         if which(own)? is .Some(path) { if reports(path, SPOCK_ENGINE)? { return path } }
         setup_needed("SPOCK must point to $SPOCK_ENGINE.", "unset SPOCK to fetch the pinned release, or point it to the matching executable")?
     }
-    let cache = cache_dir("spock/v0.20.0")
+    let cache = cache_dir("spock/v0.21.0")
     let binary = "$cache/spock"
     if exists(binary) { return binary }
     if which("spock")? is .Some(path) { if reports(path, SPOCK_ENGINE)? { return path } }
@@ -126,7 +126,7 @@ pub fn spock() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.
         }
     }
     if asset.is_empty() {
-        setup_needed("no prebuilt $SPOCK_ENGINE archive for $host.", "build spock v0.20.0 from https://github.com/leostera/spock and set SPOCK=/path/to/spock")?
+        setup_needed("no prebuilt $SPOCK_ENGINE archive for $host.", "build spock v0.21.0 from https://github.com/leostera/spock and set SPOCK=/path/to/spock")?
     }
     let url = "$SPOCK_RELEASE/$asset"
     let work = "$cache/part"
