@@ -6,9 +6,9 @@ disable-model-invocation: true
 
 # Structure review
 
-Judge whether the structure supports the intended behavior without unnecessary coordination. A review produces findings; correct them only when asked. To restructure a whole area, use [untangle](../untangle/SKILL.md).
+Judge whether the structure supports the intended behavior without unnecessary coordination. A review produces findings; correct them only when asked.
 
-Trace enough of the production path and its checks to understand the affected boundary. Use the principle that fits a real choice in the change: [simplicity](../yesh-router/references/principles/simplicity.md), [boundary discipline](../yesh-router/references/principles/boundary-discipline.md), [state ownership](../yesh-router/references/principles/state-ownership.md) or [prove it works](../yesh-router/references/principles/prove-it-works.md). When behavior spans nested callbacks, observers, handlers or continuations, assess the [callback family](callback-families.md) together before judging its functions.
+Trace enough of the production path and its checks to understand the affected boundary. Use the principle that fits a real choice in the change: [simplicity](simplicity.md), [boundary discipline](../invariants/references/boundary-discipline.md), [state ownership](../invariants/references/state-ownership.md) or [prove it works](../invariants/references/prove-it-works.md). When behavior spans nested callbacks, observers, handlers or continuations, assess the [callback family](callback-families.md) together before judging its functions.
 
 ## Report
 

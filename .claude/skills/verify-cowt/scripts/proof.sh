@@ -1,7 +1,7 @@
 #!/bin/sh
 # Drive cowt end to end in scratch repos and print one PASS/FAIL line per behavior ID.
 # Usage: proof.sh [--bin PATH] [--only PREFIX] [--keep] [--real REPO]
-#   --bin    cowt to test (default: this repo's skills/yesh-router/bin/cowt)
+#   --bin    cowt to test (default: this repo's skills/cowt/bin/cowt)
 #   --only   run behavior IDs starting with PREFIX (e.g. SEED, CREATE)
 #   --keep   keep scratch repos (the evidence dir is always kept)
 #   --real   also seed one worktree of REPO with the cowt under test and report seconds and disk MB;
@@ -10,7 +10,7 @@
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 repo_root=$(cd "$here/../../../.." && pwd)
-BIN="$repo_root/skills/yesh-router/bin/cowt" ONLY='' KEEP=0 REAL=''
+BIN="$repo_root/skills/cowt/bin/cowt" ONLY='' KEEP=0 REAL=''
 while [ $# -gt 0 ]; do
   case $1 in
     --bin) BIN=$2; shift ;;

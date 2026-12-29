@@ -280,39 +280,3 @@ fn Links.line(mut f: Links, line: MdLine, known: Map<str, str>, dir: str) needs 
         at = end
     }
 }
-
-/// Raw targets of `](target)` in one line, with no spaces or `)` inside.
-pub fn raw_targets(line: str) -> Vec<str> {
-    let out: Vec<str> = []
-    let at: u64 = 0
-    while std.text.find_sub_in(line, at, line.len(), "](") is .Some(open) {
-        let end = open + 2
-        while end < line.len() && line.byte(end) != ')' && !is_blank(line.byte(end)) { end += 1 }
-        at = open + 2
-        if end < line.len() && line.byte(end) == ')' && end > open + 2 {
-            out.push(line[open + 2..end].clone())
-            at = end + 1
-        }
-    }
-    out
-}
-
-/// Files linked inside one `## heading` section.
-pub fn section_files(path: str, heading: str, bullets: bool) -> Vec<str> needs { std.sys.Fs } fails { Stop } {
-    if !is_file(path) { return [] }
-    let source = real(path)
-    let dir = dir_of(source)
-    let out: Vec<str> = []
-    let inside = false
-    for line in visible_lines(read(source)?) {
-        if line.text.starts_with("## ") {
-            inside = line.text[3..line.text.len()].trim() == heading
-            continue
-        }
-        if !inside || (bullets && !line.text.trim_start().starts_with("- ")) { continue }
-        for raw in raw_targets(line.text) {
-            if local_target(dir, raw) is .Some(link) { out.push(link.resolved.clone()) }
-        }
-    }
-    out
-}

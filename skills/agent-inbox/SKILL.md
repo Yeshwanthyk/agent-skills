@@ -7,7 +7,7 @@ argument-hint: "capture | log | catch-up | triage | record | audit [project]"
 
 # Agent inbox
 
-A chief-of-staff ledger for work projects. Load it when the user names agent-inbox or the vault, or when yesh-router sends a correction to **Record**. Write only for the action asked for; project actions write only about a project.
+A chief-of-staff ledger for work projects. Write only for the action asked for; project actions write only about a project.
 
 ## Open the vault
 
@@ -37,7 +37,8 @@ Run the one the user asked for.
 
 ### Record
 
-yesh, a reviewer or cubic corrects something the agent did. Runs without being asked.
+"record that", "log this mistake". The user, a reviewer or cubic corrected something the agent did.
+
 1. Name it: reuse an existing check name from `mistakes.md`, `repos/<repo>/slop-gate.md` or `candidates.md` when one fits; otherwise coin a short kebab-case name for what to look for.
 2. Append a row to `candidates.md`: date, name, repo (or `any`), the short quote, source link.
 3. When that name has 4 rows across at least 2 sessions and no entry yet, promote it: one line, `- **name**: <check>`, in `repos/<repo>/slop-gate.md` when it names one repo's code, else under **Replies** or **Code** in `mistakes.md`. A name already in one file never goes in the other.

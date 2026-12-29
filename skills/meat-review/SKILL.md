@@ -1,6 +1,7 @@
 ---
 name: meat-review
 description: "Review a diff, commit, branch, PR, or uncommitted change as an abridged reading of what to read, why, and the risks, in chat, a T3 page, or kvim. Also supplies visual PR excerpts."
+disable-model-invocation: true
 ---
 
 # Meat review

@@ -1,6 +1,7 @@
 ---
 name: extract-taste
 description: "Extract a design canvas from a visual reference, build in its style or use an existing taste/ canvas."
+disable-model-invocation: true
 ---
 
 # Extract taste

@@ -1,6 +1,7 @@
 ---
 name: viz
 description: "Render interactive flows, sequences, statecharts, call trees, diffs and charts from compact .viz data."
+disable-model-invocation: true
 ---
 
 # Viz

@@ -8,7 +8,7 @@ disable-model-invocation: true
 
 A verification skill is a project-local `verify-<app>/` skill that lets a cold agent launch, inspect, drive, and prove one application surface. This skill owns its lifecycle: create one, audit one, or repair one.
 
-**Formal.** To model-check, prove, or formally verify a property of the code, use [formal-verification-skill](../formal-verification-skill/SKILL.md) instead.
+**Formal.** To model-check, prove, or formally verify a property of the code, use the [formal verifier](../invariants/references/formal-verifier.md) in `invariants` instead.
 
 ## Branches
 
@@ -36,7 +36,7 @@ These hold in every branch.
 
 - **Drive the real surface.** Use the launched application through its own controls, commands, or endpoints, and capture the initiating action, the observable result, and material side effects. A drive that feeds stand-in inputs instead of calling the real code path is a verifier defect, not a pass.
 - **Doctor is not proof.** Doctor says an instance is safe to drive, not that features work. When doctor passes and a drive fails, explain the gap before reporting either.
-- **Clean up what the run owns.** Tear down the processes, ports, browser profiles, accounts, and scratch state the run created, after successful and failed attempts alike. Kill the processes the run started by PID, never by process name. Leave everything else in place. Preserve evidence through cleanup and confirm it remains afterwards. When deciding which of these the run owns and how concurrent runs stay apart, read [state-ownership](../yesh-router/references/principles/state-ownership.md).
+- **Clean up what the run owns.** Tear down the processes, ports, browser profiles, accounts, and scratch state the run created, after successful and failed attempts alike. Kill the processes the run started by PID, never by process name. Leave everything else in place. Preserve evidence through cleanup and confirm it remains afterwards. When deciding which of these the run owns and how concurrent runs stay apart, read [state-ownership](../invariants/references/state-ownership.md).
 - **Recover from surprises.** After a surprising or failed drive, restore a known state and run doctor again before the next drive. When doctor passes but the surface is stuck (a wedged UI on a healthy process), reset or relaunch.
 
 ## Create
@@ -69,7 +69,7 @@ When a launch, doctor, or drive step is repeated or fragile, ship it as a rerunn
 
 ### Prove the skill
 
-When proving the generated skill works, read [prove-it-works](../yesh-router/references/principles/prove-it-works.md).
+When proving the generated skill works, read [prove-it-works](../invariants/references/prove-it-works.md).
 
 1. Validate frontmatter and every relative reference, and run the repository's lint and type checks on the shipped scripts.
 2. Follow the generated launch and doctor instructions.
@@ -86,9 +86,9 @@ When the seed data lacks a precondition a journey needs, the journey reports a f
 
 Audit skips step 7 and reports `findings` or `clean`. Repair runs every step.
 
-1. **Locate.** Find the project-local skill by what it does: launches and drives a surface, with launch, doctor, drive, cleanup, and feature-map instructions. A skill that runs a model checker, prover, or code-level verifier against named code belongs to [formal-verification-skill](../formal-verification-skill/SKILL.md). Ask the user to choose when several qualify. Switch to Create when none exists and the user wants one.
+1. **Locate.** Find the project-local skill by what it does: launches and drives a surface, with launch, doctor, drive, cleanup, and feature-map instructions. A skill that runs a model checker, prover, or code-level verifier against named code belongs to the [formal verifier](../invariants/references/formal-verifier.md) in `invariants`. Ask the user to choose when several qualify. Switch to Create when none exists and the user wants one.
 2. **Index.** Reconcile `features/README.md` with its feature files. Mark dead entries, and propose only features backed by a concrete registered surface, per [feature-map](references/feature-map.md). Sweep commits since the last audit for user-facing surfaces the map lacks, naming a concrete source path for each. Live behavior outranks prior run summaries and session records.
-3. **Source review.** Account for each feature recipe in scope against current entry points and implementation, with concise source evidence and a proposed live recipe per feature. Use the [shared delegation contract](../yesh-router/references/delegation.md) when delegation earns its overhead.
+3. **Source review.** Account for each feature recipe in scope against current entry points and implementation, with concise source evidence and a proposed live recipe per feature.
 4. **Reconcile.** Verify suspected drift and combine overlapping live recipes into the fewest safe application states.
 5. **Live pass.** Run doctor, then drive the mapped features in scope. Required in Audit too: an audit with no live drive returns `blocked`, never `clean` or `findings`. A doctor failure caused by skill drift is drift: in Repair, fix it and retry once before returning `blocked`. Record `verified-unreachable` only with its route and prerequisite; any other gap in coverage is `blocked`.
 6. **Triage.** Classify each failure as a verifier defect or a product defect, and list both.

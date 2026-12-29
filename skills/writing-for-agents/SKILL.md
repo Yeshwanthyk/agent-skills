@@ -1,6 +1,7 @@
 ---
 name: writing-for-agents
 description: Write, edit, trim, or review a document an agent reads, such as a skill, its description, AGENTS.md, CLAUDE.md, or a doc reached by a pointer.
+disable-model-invocation: true
 metadata:
   credits: "Matt Pocock, https://github.com/mattpocock/skills/tree/main/skills/productivity/writing-for-agents, MIT (see LICENSE)"
 ---

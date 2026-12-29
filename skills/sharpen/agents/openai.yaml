@@ -1,0 +1,6 @@
+interface:
+  display_name: "Sharpen"
+  short_description: "Sharpen a request, then do it"
+  default_prompt: "Use $sharpen to sharpen this request and carry it out."
+policy:
+  allow_implicit_invocation: false

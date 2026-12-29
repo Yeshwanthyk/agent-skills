@@ -1,0 +1,6 @@
+interface:
+  display_name: "Reframe"
+  short_description: "Find the expert terms and rewrite the request"
+  default_prompt: "Use $reframe to find the expert terms for this and rewrite it."
+policy:
+  allow_implicit_invocation: false

@@ -1,6 +1,7 @@
 ---
 name: unslop
 description: "Trim jargon and filler in prose, docs, PRs and commits. Use plain mode on request."
+disable-model-invocation: true
 ---
 
 # Unslop

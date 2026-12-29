@@ -1,11 +1,12 @@
 ---
 name: recap
 description: "Report progress since the last user message, check a worker, or restate the problem for alignment."
+disable-model-invocation: true
 ---
 
 # Recap
 
-Read-only. Use [resume](../yesh-router/playbooks/resume.md) for earlier sessions.
+Read-only. For earlier sessions, read their logs as leads and check them against live git state.
 
 ## Gather
 

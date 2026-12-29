@@ -22,6 +22,6 @@ The invocation cut of splitting (the sequence cut lives in `SKILL.md`): split of
 When user-invoked skills multiply past what you can remember, that piled-up cognitive load is cured by a **router skill**: one user-invoked skill that names the others and when to reach for each, so the human has one skill to remember instead of many. Hosts give it two ways to reach them:
 
 - **By hint:** the router names the skill and the human types it.
-- **By path:** the router links each user-invoked skill's `SKILL.md`, and the agent reads that file when a trigger matches. Hiding a skill removes it from the host's skill list, not from the file system. `yesh-router` works this way on Claude Code and pi.
+- **By path:** the router links each user-invoked skill's `SKILL.md`, and the agent reads that file when a trigger matches. Hiding a skill removes it from the host's skill list, not from the file system.
 
-Link by relative path from the router folder (`../blast-radius/SKILL.md`), so the link holds wherever the collection is installed.
+Link by relative path from the router folder (`../<skill>/SKILL.md`), so the link holds wherever the collection is installed.

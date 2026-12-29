@@ -1,0 +1,6 @@
+interface:
+  display_name: "Recap"
+  short_description: "Progress since your last message, or a worker's status"
+  default_prompt: "Use $recap to catch me up."
+policy:
+  allow_implicit_invocation: false
