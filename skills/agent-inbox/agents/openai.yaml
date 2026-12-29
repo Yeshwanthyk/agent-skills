@@ -1,0 +1,6 @@
+interface:
+  display_name: "Agent Inbox"
+  short_description: "Track work projects in the Obsidian vault"
+  default_prompt: "Use $agent-inbox to capture, log or catch up on a project."
+policy:
+  allow_implicit_invocation: false

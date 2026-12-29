@@ -1,0 +1,6 @@
+interface:
+  display_name: "Extract Taste"
+  short_description: "Turn a visual reference into a live design canvas"
+  default_prompt: "Use $extract-taste to build a design canvas from this reference."
+policy:
+  allow_implicit_invocation: false

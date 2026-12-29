@@ -1,0 +1,6 @@
+interface:
+  display_name: "Unslop"
+  short_description: "Trim jargon and filler from prose"
+  default_prompt: "Use $unslop to clean up this text."
+policy:
+  allow_implicit_invocation: false
