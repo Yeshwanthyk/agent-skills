@@ -1,11 +1,12 @@
 # Agent skills
 
-Sixteen skills for Claude Code, Codex, pi, and other agents that read `SKILL.md` folders. All are manual: an agent works without them until you name one. Nothing routes to them or chains them.
+Seventeen skills for Claude Code, Codex, pi, and other agents that read `SKILL.md` folders. All are manual: an agent works without them until you name one. Nothing routes to them or chains them.
 
 | Skill | Use it to |
 | --- | --- |
 | [`invariants`](./skills/invariants) | Check state transitions with TLA+ and EveryState, Spock, tla-ts or Harrow, prove properties with Lean, test contracts with generated inputs, or build a rerunnable formal check for a project. |
 | [`hillclimb`](./skills/hillclimb) | Make something measurably faster or better. Includes the checklist for vetting a performance number. |
+| [`prototype`](./skills/prototype) | Settle a design or empirical question with a small throwaway experiment, judged against the project's principles and goals. |
 | [`pause-safely`](./skills/pause-safely) | Stop cleanly with a resume note, or pick up from one. |
 | [`viz`](./skills/viz) | Render a flow, statechart, call tree, diff or chart from a few lines of text. |
 | [`recap`](./skills/recap) | Catch up on a chat: what's done, what's left, and what needs your call. |
@@ -46,4 +47,4 @@ The skills' own tools are written in [Blood](https://github.com/anomalyco/blood)
 
 ## Credits
 
-`writing-for-agents` is adapted from [mattpocock/skills](https://github.com/mattpocock/skills) (MIT). The `show-me` PR sections draw on its `pr` skill and on Dex Horthy's [humanlayer/skills](https://github.com/humanlayer/skills). `hillclimb`, `pause-safely` and `reframe` draw on the [Cursor pstack plugin](https://github.com/cursor/plugins/tree/main/pstack) (MIT), the [formal verifier](skills/invariants/references/formal-verifier.md) on its `create-formal-verification-skill` (0.15.27) and `maintain-formal-verification-skill` (0.15.36), and `tla-chart`'s rule loop and state-graph check on its `statechart` (0.15.36). The staged-delivery rules in [prove-it-works](skills/invariants/references/prove-it-works.md) draw on [Vuk97/forward-implementation-first](https://github.com/Vuk97/forward-implementation-first). `extract-taste` is from [ibelick/skills](https://github.com/ibelick/skills/tree/main/skills/extract-taste).
+`writing-for-agents` is adapted from [mattpocock/skills](https://github.com/mattpocock/skills) (MIT). The `show-me` PR sections draw on its `pr` skill and on Dex Horthy's [humanlayer/skills](https://github.com/humanlayer/skills). `hillclimb`, `pause-safely`, `prototype` and `reframe` draw on the [Cursor pstack plugin](https://github.com/cursor/plugins/tree/main/pstack) (MIT), the [formal verifier](skills/invariants/references/formal-verifier.md) on its `create-formal-verification-skill` (0.15.27) and `maintain-formal-verification-skill` (0.15.36), and `tla-chart`'s rule loop and state-graph check on its `statechart` (0.15.36). The staged-delivery rules in [prove-it-works](skills/invariants/references/prove-it-works.md) draw on [Vuk97/forward-implementation-first](https://github.com/Vuk97/forward-implementation-first). `extract-taste` is from [ibelick/skills](https://github.com/ibelick/skills/tree/main/skills/extract-taste).

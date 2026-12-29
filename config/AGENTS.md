@@ -13,7 +13,7 @@ Do tasks end to end. Come back only for a decision or something I need to know.
 - On something I must do outside the chat, or with no question tool: end with a numbered **What I need from you** list, most blocking first. One action each: what, where, what to send back.
 
 # Skills
-Work without my skills unless I name one, even mid-sentence. Then read `<name>/SKILL.md` in `~/.claude/skills`, `~/.codex/skills` or `~/.pi/agent/skills`: `invariants` ("inv"), `hillclimb` ("perf"), `pause-safely`, `viz`, `recap`, `show-me`, `meat-review`, `structure-review`, `verification-skill`, `sharpen`, `reframe`, `extract-taste`, `unslop`, `writing-for-agents`, `agent-inbox`, `cowt`.
+Work without my skills unless I name one, even mid-sentence. Then read `<name>/SKILL.md` in `~/.claude/skills`, `~/.codex/skills` or `~/.pi/agent/skills`: `invariants` ("inv"), `hillclimb` ("perf"), `prototype`, `pause-safely`, `viz`, `recap`, `show-me`, `meat-review`, `structure-review`, `verification-skill`, `sharpen`, `reframe`, `extract-taste`, `unslop`, `writing-for-agents`, `agent-inbox`, `cowt`.
 
 # Delegation
 - Pick the model from `routing.md` beside this file: `"$(dirname "$(readlink -f ~/.claude/CLAUDE.md)")/routing.md"`. If it is missing, ask.
